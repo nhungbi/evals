@@ -223,26 +223,7 @@ class Reflection(Proposer):
             raise TypeError(f"Reflection(over_limit_retries=...) must be an integer, not {over_limit_retries!r}")
         if over_limit_retries < 0:
             raise ValueError(f"Reflection(over_limit_retries=...) must be 0 or more, not {over_limit_retries!r}")
-        # Error messages name a variable, never print a value: values may be secrets.
-        if shell_env is not None and not isinstance(shell_env, Mapping):
-            raise TypeError(f"Reflection(shell_env=...) must be a mapping or None, not a {type(shell_env).__name__}")
-        env = dict(shell_env or {})
-        for name, value in env.items():
-            if not isinstance(name, str):
-                raise TypeError(f"Reflection(shell_env=...) takes string names, not a {type(name).__name__}")
-            shown = name.partition("=")[0].partition("\0")[0]  # of a `NAME=value` key, the name only
-            if not isinstance(value, str):
-                raise TypeError(
-                    f"Reflection(shell_env=...) takes string values; {shown!r} maps to a {type(value).__name__}"
-                )
-            if "=" in name or "\0" in name or "\0" in value:
-                raise ValueError(
-                    f"Reflection(shell_env=...): {shown!r} can't be passed (a name holds no `=` or NUL, a value no NUL)"
-                )
-        if "PATH" in env and shutil.which("bash", path=env["PATH"]) is None:
-            raise ValueError(
-                "Reflection(shell_env=...) has a PATH with no bash on it: the shell runs each command in bash"
-            )
+        env = _checked_shell_env("Reflection", shell_env)
         self.model = model
         self.system_prompt = system_prompt
         self.success_threshold = success_threshold
@@ -345,34 +326,15 @@ class Reflection(Proposer):
             refused: list[dict[str, Any]] = []
             rejected: list[dict[str, str]] = []
             submitted: dict[str, str] = {}
-            agent = Agent(
-                model=self._model(),
-                system_prompt=prompt + SUBMIT_INSTRUCTIONS,
-                tools=[
+            agent = _proposer_agent(
+                self._model(),
+                prompt + SUBMIT_INSTRUCTIONS,
+                [
                     _confined_shell(work, [traces, versions, work], refused, root, running, shell_env=self._shell_env),
                     _submit_tool(work, submitted, parent, rejected, caps),
                 ],
-                # At 85% of the model's context window the messages between the first few and the last ones (the
-                # last 4 at least) are elided; the first message, the task, is never removed, nor is a pinned
-                # send-back (except by the SDK's last-resort truncation, when even the last messages don't fit).
-                # Tool outputs stay whole unless the provider rejects a request as too large, nothing calls a model
-                # (so `usage` is the whole spend), and with no archive there is no retrieval tool: the agent rereads a
-                # file through its shell.
-                context_manager={
-                    "strategies": [
-                        Offload.truncate("*").when(context_utilization=0.85, preserve_recent=4),
-                        _ShortenToolResultsOnOverflow(),
-                    ],
-                    "archive": False,
-                },
-                retry_strategy=_TransientRetry(
-                    lambda error: request.log(
-                        "proposer_retry", error_type=type(error).__name__, error=str(error)[:2000]
-                    )
-                ),
-                callback_handler=None,
+                request,
             )
-            agent.add_hook(_cap_tool_output, AfterToolCallEvent)
             started = time.monotonic()
             try:
                 params, rationale, revised = await self._converse(agent, message, submitted, caps, rejected)
@@ -476,20 +438,7 @@ class Reflection(Proposer):
         return params, rationale, revised
 
     def _model(self) -> Model:
-        """The proposer's model: the given `Model`, else Bedrock at temperature 1.0, streaming, with prompt caching
-        (the agent rereads its whole conversation every turn; a cache point covers everything before it, the tool
-        definitions included) and adaptive retries."""
-        if isinstance(self.model, Model):
-            return self.model
-        return BedrockModel(
-            model_id=self.model if isinstance(self.model, str) else _DEFAULT_MODEL_ID,
-            temperature=1.0,
-            streaming=True,
-            cache_config=CacheConfig(strategy="auto"),
-            boto_client_config=BotocoreConfig(
-                retries={"max_attempts": 3, "mode": "adaptive"}, connect_timeout=256, read_timeout=256
-            ),
-        )
+        return _proposer_model(self.model)
 
     def _model_id(self) -> str | None:
         return self.config()["model"]
@@ -501,12 +450,7 @@ class Reflection(Proposer):
         """Model id, the sha256 of the system prompt (None for the default prompt), `success_threshold`, and
         `over_limit_retries`. `shell_env` is left out (its values may be secrets), so a run may resume with a
         different one."""
-        if isinstance(self.model, str):
-            model_id: str | None = self.model
-        elif self.model is None:
-            model_id = _DEFAULT_MODEL_ID
-        else:
-            model_id = self.model.get_config().get("model_id")
+        model_id = _proposer_model_id(self.model)
         prompt = None if self.system_prompt is None else hashlib.sha256(self.system_prompt.encode()).hexdigest()
         return {
             "model": model_id,
@@ -514,6 +458,88 @@ class Reflection(Proposer):
             "success_threshold": self.success_threshold,
             "over_limit_retries": self.over_limit_retries,
         }
+
+
+def _checked_shell_env(owner: str, shell_env: Mapping[str, str] | None) -> dict[str, str]:
+    """A copy of a proposer's `shell_env`, checked: string names and values, no `=` or NUL in a name, no NUL in a
+    value, and a `PATH` with `bash` on it. Errors name a variable, never print a value: values may be secrets.
+
+    Raises:
+        TypeError: `shell_env` isn't a mapping of strings to strings.
+        ValueError: A name or value can't be passed, or `PATH` has no `bash`.
+    """
+    if shell_env is not None and not isinstance(shell_env, Mapping):
+        raise TypeError(f"{owner}(shell_env=...) must be a mapping or None, not a {type(shell_env).__name__}")
+    env = dict(shell_env or {})
+    for name, value in env.items():
+        if not isinstance(name, str):
+            raise TypeError(f"{owner}(shell_env=...) takes string names, not a {type(name).__name__}")
+        shown = name.partition("=")[0].partition("\0")[0]  # of a `NAME=value` key, the name only
+        if not isinstance(value, str):
+            raise TypeError(f"{owner}(shell_env=...) takes string values; {shown!r} maps to a {type(value).__name__}")
+        if "=" in name or "\0" in name or "\0" in value:
+            raise ValueError(
+                f"{owner}(shell_env=...): {shown!r} can't be passed (a name holds no `=` or NUL, a value no NUL)"
+            )
+    if "PATH" in env and shutil.which("bash", path=env["PATH"]) is None:
+        raise ValueError(f"{owner}(shell_env=...) has a PATH with no bash on it: the shell runs each command in bash")
+    return env
+
+
+def _proposer_agent(model: Model, system_prompt: str, tools: list[Any], request: ProposalRequest) -> Agent:
+    """A proposer's agent: `model`, `system_prompt`, and `tools`, with no output streamed and tool output capped.
+
+    At 85% of the model's context window the messages between the first few and the last ones (the last 4 at least)
+    are elided; the first message, the task, is never removed, nor is a pinned send-back (except by the SDK's
+    last-resort truncation, when even the last messages don't fit). Tool outputs stay whole unless the provider rejects
+    a request as too large, nothing calls a model (so `usage` is the whole spend), and with no archive there is no
+    retrieval tool: the agent rereads a file through its shell. A transient model error is retried in the same
+    conversation (`_TransientRetry`), each retry logged as `proposer_retry`.
+    """
+    agent = Agent(
+        model=model,
+        system_prompt=system_prompt,
+        tools=tools,
+        context_manager={
+            "strategies": [
+                Offload.truncate("*").when(context_utilization=0.85, preserve_recent=4),
+                _ShortenToolResultsOnOverflow(),
+            ],
+            "archive": False,
+        },
+        retry_strategy=_TransientRetry(
+            lambda error: request.log("proposer_retry", error_type=type(error).__name__, error=str(error)[:2000])
+        ),
+        callback_handler=None,
+    )
+    agent.add_hook(_cap_tool_output, AfterToolCallEvent)
+    return agent
+
+
+def _proposer_model(model: Model | str | None) -> Model:
+    """A proposer agent's model: the given `Model`, else Bedrock at temperature 1.0, streaming, with prompt caching
+    (the agent rereads its whole conversation every turn; a cache point covers everything before it, the tool
+    definitions included) and adaptive retries."""
+    if isinstance(model, Model):
+        return model
+    return BedrockModel(
+        model_id=model if isinstance(model, str) else _DEFAULT_MODEL_ID,
+        temperature=1.0,
+        streaming=True,
+        cache_config=CacheConfig(strategy="auto"),
+        boto_client_config=BotocoreConfig(
+            retries={"max_attempts": 3, "mode": "adaptive"}, connect_timeout=256, read_timeout=256
+        ),
+    )
+
+
+def _proposer_model_id(model: Model | str | None) -> str | None:
+    """The model id a proposer's `config()` records: the given id, the default's, or the `Model`'s."""
+    if isinstance(model, str):
+        return model
+    if model is None:
+        return _DEFAULT_MODEL_ID
+    return model.get_config().get("model_id")
 
 
 def _outside(command: str, roots: Sequence[str], cwd: str, home: str | None = None) -> list[str]:
@@ -1304,16 +1330,7 @@ def _guard(
     value `space.validate` refuses (over its `size_cap`, a `SKILL.md` that changes its `name`, invalid JSON) is
     dropped; a value that leaks a shown train trial (`_leak`) is dropped.
     """
-    shown = [
-        t
-        for t in request.trials
-        if t.split == "train" and t.status in (TrialStatus.COMPLETED, TrialStatus.AGENT_FAILURE)
-    ]
-    names = sorted({t.case_name for t in shown})
-    sources = [str(request.inputs.get(name, "")) for name in names]
-    for t in shown:
-        sources.append("" if t.output is None else str(t.output))
-        sources += _message_text(t.trajectory)
+    names, sources = _shown_sources(request)
     updates: dict[str, str] = {}
     dropped: dict[str, str] = {}
     screened: list[str] = []
@@ -1335,6 +1352,23 @@ def _guard(
             continue
         updates[key] = value
     return updates, dropped, screened
+
+
+def _shown_sources(request: ProposalRequest) -> tuple[list[str], list[str]]:
+    """What the leakage screen checks a proposed text against: the shown train trials' case names, sorted, and every
+    text the agent was shown from them (each case's input, each trial's output and every message of its conversation;
+    the evaluators' reasons are not among them). Trials that completed or failed only: the others were never shown."""
+    shown = [
+        t
+        for t in request.trials
+        if t.split == "train" and t.status in (TrialStatus.COMPLETED, TrialStatus.AGENT_FAILURE)
+    ]
+    names = sorted({t.case_name for t in shown})
+    sources = [str(request.inputs.get(name, "")) for name in names]
+    for t in shown:
+        sources.append("" if t.output is None else str(t.output))
+        sources += _message_text(t.trajectory)
+    return names, sources
 
 
 def _message_text(trajectory: Any) -> list[str]:
