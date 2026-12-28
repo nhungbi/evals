@@ -223,6 +223,32 @@ On the four Phase 3 cases, the deterministic tags were: evals #728 none; evals #
 3. Leftover-hint check.
 4. Frozen images with recorded versions.
 
+Status: code done; L1 and L2 checked against Change2Task's released code; L3 is a hook with no agent behind it yet. Run it with `fix-cases --change2task [--modern-ref REF]`.
+
+Change2Task's code is out: `microsoft/RepoLaunch`, branch `change2task` (v0.3.0, MIT). `change2task.py` follows that code where it and the paper differ, and says which functions are ported.
+- **Modern base:** `--modern-ref` (default `origin/HEAD`), resolved once per run so every task shares it.
+- **L1:** `git apply --reverse --check`, then apply.
+- **L2:** for each removed/added group in a hunk, find the added text exactly, then with indentation normalized; replace it only if it occurs once, reindenting the removed text. A moved file is found by name under a same-named parent. Pure additions or deletions, new or deleted files, and import-only groups put the whole PR outside L2. The paper says import-only changes are skipped; the released code rejects them, and this follows the code.
+- **L3:** `Reconstructor` hook that edits a scratch repo of the modern base, given every earlier level's feedback; up to 4 attempts.
+- **Qualification:** non-empty patch, `git diff --check`, changed `.py`/`.json`/`.toml` files reparse.
+- **Scope:** no test files (both our rule and Change2Task's), lock files, dependency manifests, `.git` or `.github`. Change2Task's other protected paths (`paper/`, `evaluation*/` and so on) describe its own repo and are left out.
+- **Size gates and fidelity:** the published weights and gates. Change2Task takes the PR's check counts from the benchmark; here the source target count is the test functions the PR's test patch adds or changes, and the source regression count is set to the modern one, since the pre-merge commit didn't run.
+- **Lifecycle:** the PR's test modules as they are on the modern base, 2 runs on the task state and 4 on the healthy/restored tree (the restoration patch is the inverse of the task patch, so healthy and restored are the same tree). A target check passes in every healthy run and fails by assertion in every task-state run; an error, including an import failure, doesn't count, as in the released lifecycle. A regression check passes everywhere. Change2Task gets its checks from a benchmark and rejects a candidate when one flakes; here they're found in the test modules, so a flaky test drops out instead.
+- **Agent tree:** the task state with the PR's test modules removed. The test patch adds them back, so grading and the reference/empty-patch check are unchanged.
+- **Leftover hints (Kiro's addition):** lines anywhere in the task state that name a function or class the PR added (4+ characters, not dunder) or reference the PR (`#N`, `/pull/N`). A hit tags the case `leftover-hint`, which keeps it out of the test set.
+- **Frozen images:** both image IDs and `uv pip freeze` of the test environment are kept on the case's `EnvironmentSpec`.
+
+Checked:
+- Ported 7 of the released tests (fidelity weights, directional gates, scope rules, moved-file lookup, a target that still passes, untracked files in the diff).
+- Ran the released L2 grouping, `replace_unique` and `profile_patch` on its 900 public task pairs and ran ours on the same inputs: 597 source patches grouped, 963 patches profiled and 680 synthetic replace cases (exact, indented, duplicated, absent) all gave identical results.
+- Host run (no containers), forcing the fallback with today's main as the modern base: evals #728 and #717 and harness-sdk #7203 and #7150 all became L1 cases, and on each the reference fix scored 1.0 and an empty patch 0.0.
+- Which level would apply, on the 69 mined PRs with a source change and test modules still on today's main (35 evals, 34 harness-sdk): L1 reverse-applies for 46 and L2 maps 2 (both also L1). For the 23 that L1 can't undo, L2 rejects all of them: 22 have a pure addition or an import-only group, which the released rules put outside L2. So older PRs will mostly need L3.
+
+Not done yet:
+- An L3 agent behind the hook.
+- Tasks share a modern commit but not an image: each task's image is built from its own task state. Sharing one image and applying the task patch at run time would save Change2Task's 38.9% setup time.
+- Change2Task's semantic review (two LLM judges on each pair) isn't built; the fix-case judges see the statement, restoration patch and tests instead.
+
 **Phase 6: Review comments**
 1. Review-round extractor.
 2. Screener with the skip list, linker, criterion labeler.

@@ -112,7 +112,7 @@ def test_parse_junit():
         "tests.test_a::a": "passed",
         "tests.test_a::b": "failed",
         "tests.test_a::c": "skipped",
-        "tests.test_a::d": "failed",
+        "tests.test_a::d": "error",
     }
 
 

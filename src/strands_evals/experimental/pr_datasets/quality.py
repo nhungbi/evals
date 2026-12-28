@@ -7,6 +7,8 @@
   URL or another issue, which the code-host denylist blocks anyway.
 - **port:** the statement describes a change already made in another SDK (a ``[PORT]`` issue), so
   the other SDK's code is the answer. Not one of SWE-rebench V2's tags.
+- **leftover-hint:** a Change2Task task state still mentions what was undone (in docs, the
+  changelog or other code), so the agent can read the answer off the tree.
 
 B1 (unrelated regression tests fail a correct fix) needs agent runs, so it is not set here.
 """
@@ -22,6 +24,11 @@ B2 = "B2"
 B2_PRIVATE = "B2-private"
 B3 = "B3"
 PORT = "port"
+LEFTOVER_HINT = "leftover-hint"
+
+HINT_SUFFIXES = frozenset({".py", ".pyi", ".md", ".rst", ".txt", ".toml", ".yaml", ".yml", ".json", ".cfg", ".ini"})
+_MAX_HINT_FILE = 1_000_000
+_MIN_HINT_NAME = 4
 
 _IDENTIFIER = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 _URL = re.compile(r"https?://\S+")
@@ -47,8 +54,13 @@ class Interface(BaseModel):
         return not module.startswith("_") and not any(p.startswith("_") for p in self.qualname.split("."))
 
 
-def changed_interfaces(clone: Path, start_sha: str, end_sha: str, paths: list[str]) -> list[Interface]:
-    """Definitions in ``paths`` that are new at ``end_sha`` or have a different signature than at ``start_sha``."""
+def changed_interfaces(
+    clone: Path, start_sha: str, end_sha: str, paths: list[str], new_only: bool = False
+) -> list[Interface]:
+    """Definitions in ``paths`` that are new at ``end_sha`` or have a different signature than at ``start_sha``.
+
+    With ``new_only``, only definitions that don't exist at ``start_sha``.
+    """
     found = []
     for path in paths:
         if not path.endswith(".py"):
@@ -56,8 +68,9 @@ def changed_interfaces(clone: Path, start_sha: str, end_sha: str, paths: list[st
         before = _definitions(_show(clone, start_sha, path))
         after = _definitions(_show(clone, end_sha, path))
         for qualname, (kind, signature) in after.items():
-            if before.get(qualname, (None, None))[1] != signature:
-                found.append(Interface(kind=kind, qualname=qualname, path=path, signature=signature))
+            if qualname in before and (new_only or before[qualname][1] == signature):
+                continue
+            found.append(Interface(kind=kind, qualname=qualname, path=path, signature=signature))
     return found
 
 
@@ -81,6 +94,56 @@ def tag_case(statement: str, test_patch: str, interfaces: list[Interface]) -> tu
     if _PORT.search(statement):
         tags.append(PORT)
     return tags, [i for i in unstated if i.public]
+
+
+class LeftoverHint(BaseModel):
+    """A line in the task state that mentions something the task undid."""
+
+    path: str
+    line: int
+    term: str
+    text: str
+
+
+def leftover_terms(added: list[Interface], pr: int) -> dict[str, re.Pattern[str]]:
+    """What to look for: names the PR added, and references to the PR itself (as in a changelog entry).
+
+    Names shorter than four characters and dunder names are left out as too common (Kiro's cut-off).
+    """
+    terms = {
+        i.name: re.compile(rf"\b{re.escape(i.name)}\b")
+        for i in added
+        if len(i.name) >= _MIN_HINT_NAME and not i.name.startswith("__")
+    }
+    terms[f"#{pr}"] = re.compile(rf"(?<![\w&])#{pr}\b|/pull/{pr}\b")
+    return terms
+
+
+def find_leftover_hints(tree: Path, terms: dict[str, re.Pattern[str]], limit: int = 50) -> list[LeftoverHint]:
+    """Lines in text files under ``tree`` that match a term (Change2Task's leftover-hint check)."""
+    hints: list[LeftoverHint] = []
+    for path in sorted(tree.rglob("*")):
+        if not _hint_file(path, tree):
+            continue
+        try:
+            text = path.read_text()
+        except (UnicodeDecodeError, OSError):
+            continue
+        for number, line in enumerate(text.splitlines(), start=1):
+            for term, pattern in terms.items():
+                if pattern.search(line):
+                    rel = path.relative_to(tree).as_posix()
+                    hints.append(LeftoverHint(path=rel, line=number, term=term, text=line.strip()[:200]))
+                    if len(hints) >= limit:
+                        return hints
+    return hints
+
+
+def _hint_file(path: Path, tree: Path) -> bool:
+    if not path.is_file() or ".git" in path.relative_to(tree).parts:
+        return False
+    named = path.name.upper().startswith(("CHANGELOG", "CHANGES", "README", "HISTORY"))
+    return (named or path.suffix in HINT_SUFFIXES) and path.stat().st_size <= _MAX_HINT_FILE
 
 
 def interface_hint(interfaces: list[Interface]) -> str | None:

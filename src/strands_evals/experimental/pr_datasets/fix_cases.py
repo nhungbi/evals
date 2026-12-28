@@ -8,6 +8,9 @@ pass-to-pass, and a PR with no fail-to-pass test is dropped (Repo2RLEnv, SWE-ben
 
 Grading applies only the agent's code changes, never its edits to tests or test config, adds
 the test patch, and runs the tests as an unprivileged user in a fresh container.
+
+When the images don't build or the tests don't run at the pre-merge commit, ``build_fix_case``
+hands the PR to a fallback, normally ``change2task.build_change2task_case``.
 """
 
 import hashlib
@@ -36,7 +39,16 @@ from .environment import (
     write_contexts,
 )
 from .judges import Judges, JudgeVerdict, judge_case, passes
-from .quality import B2_PRIVATE, PORT, Interface, changed_interfaces, interface_hint, tag_case
+from .quality import (
+    B2_PRIVATE,
+    LEFTOVER_HINT,
+    PORT,
+    Interface,
+    LeftoverHint,
+    changed_interfaces,
+    interface_hint,
+    tag_case,
+)
 from .records import AuthorType, PullRequestRecord
 from .statements import find_leaks
 
@@ -56,13 +68,20 @@ RERUNS = 3
 _JUNIT_MARKER = "=====PR-DATASETS-JUNIT====="
 _APPLY_FAILED = 97
 
+Construction = Literal["pre-merge", "patch-reversal", "code-mapping", "agent-reconstruction"]
+"""How the start state was made: the PR's own pre-merge commit, or a Change2Task level (L1, L2, L3)."""
+
 
 class FixCase(BaseModel):
     """One fix-from-issue case. The agent sees only ``agent_view()``: the case ID, statement and any interface hint.
 
     Attributes:
+        start_sha: The pre-merge commit, or for a Change2Task case the modern base the task state is built on.
         test_files: Repo-relative test modules the test patch touches; run for grading.
         hidden_paths: Test files that exist at the start commit; removed from the agent image.
+        task_patch: Change2Task only: the patch that turns ``start_sha`` into the task state (before
+            the test files are removed). ``source_patch`` is its inverse.
+        fidelity: Change2Task only: profile fidelity of ``source_patch`` against the PR's own source change.
     """
 
     case_id: str
@@ -84,6 +103,10 @@ class FixCase(BaseModel):
     tags: list[str] = Field(default_factory=list)
     hinted_interfaces: list[Interface] = Field(default_factory=list)
     judge_verdicts: list[JudgeVerdict] = Field(default_factory=list)
+    construction: Construction = "pre-merge"
+    task_patch: str = ""
+    fidelity: float | None = None
+    leftover_hints: list[LeftoverHint] = Field(default_factory=list)
 
     @property
     def interface_hint(self) -> str | None:
@@ -91,7 +114,8 @@ class FixCase(BaseModel):
 
     @property
     def test_set_eligible(self) -> bool:
-        """Held-out test set: an issue statement, all judges pass, no private-name tests, not a port, not by Strandly.
+        """Held-out test set: an issue statement, all judges pass, no private-name tests, not a port,
+        no leftover hints, not by Strandly.
 
         Leaving out ``port`` cases is Kiro's rule: their statement links to the other SDK's change.
         """
@@ -100,6 +124,7 @@ class FixCase(BaseModel):
             and passes(self.judge_verdicts, unanimous=True)
             and B2_PRIVATE not in self.tags
             and PORT not in self.tags
+            and LEFTOVER_HINT not in self.tags
             and self.pr_author_type != AuthorType.STRANDLY
         )
 
@@ -154,11 +179,13 @@ def split_diff(clone: Path, start_sha: str, end_sha: str, package_dir: str) -> t
 
 
 def parse_junit(xml: str) -> dict[str, str]:
-    """Map ``classname::name`` to ``passed``, ``failed`` or ``skipped``."""
+    """Map ``classname::name`` to ``passed``, ``failed`` (an assertion), ``error`` or ``skipped``."""
     outcomes: dict[str, str] = {}
     for case in ET.fromstring(xml).iter("testcase"):
         test_id = f"{case.get('classname', '')}::{case.get('name', '')}"
-        if case.find("failure") is not None or case.find("error") is not None:
+        if case.find("error") is not None:
+            outcomes[test_id] = "error"
+        elif case.find("failure") is not None:
             outcomes[test_id] = "failed"
         elif case.find("skipped") is not None:
             outcomes[test_id] = "skipped"
@@ -222,8 +249,47 @@ def classify_tests(before: dict[str, str], after_runs: list[dict[str, str]]) -> 
     return fail_to_pass, pass_to_pass
 
 
+Outcomes = dict[str, str]
+
+
+def run_states(
+    runtime: ContainerRuntime,
+    spec: EnvironmentSpec,
+    out: Path,
+    test_patch: str,
+    source_patch: str,
+    test_files: list[str],
+    before_runs: int = 1,
+    after_runs: int = RERUNS,
+) -> tuple[list[Outcomes], list[Outcomes]] | str:
+    """Build both images, then run the tests before and after the source patch: (before runs, after runs).
+
+    Returns why it failed instead if an image didn't build or a run gave no report.
+    ``out/base/repo`` must hold the start tree.
+    """
+    base, agent = write_contexts(spec, out)
+    try:
+        runtime.build(base, spec.base_tag)
+        runtime.build(agent, spec.agent_tag)
+    except subprocess.CalledProcessError:
+        return "image build failed"
+    task_dir = _task_dir(out / "task", {"test.patch": test_patch, "source.patch": source_patch})
+    before = [run_tests(runtime, spec, task_dir, test_files, [("test.patch", ())]) for _ in range(before_runs)]
+    after = [
+        run_tests(runtime, spec, task_dir, test_files, [("test.patch", ()), ("source.patch", ())])
+        for _ in range(after_runs)
+    ]
+    if any(run is None for run in before + after):
+        return "tests did not run"
+    return [r for r in before if r is not None], [r for r in after if r is not None]
+
+
 StatementGenerator = Callable[[PullRequestRecord, str], str]
 """Writes a problem statement from a PR and its source patch, e.g. wrapping ``statements.generate_statement``."""
+
+Fallback = Callable[[PullRequestRecord, str, Literal["issue", "generated"]], "FixCase | None"]
+"""Builds a case another way when the pre-merge commit doesn't build or run its tests; gets the
+PR, its problem statement and where the statement came from."""
 
 
 def build_fix_case(
@@ -233,11 +299,13 @@ def build_fix_case(
     runtime: ContainerRuntime,
     reruns: int = RERUNS,
     generate: StatementGenerator | None = None,
+    fallback: Fallback | None = None,
 ) -> FixCase | None:
     """Build and validate one case, or None with a logged reason when the PR doesn't qualify.
 
     A PR with no linked issue gets a generated statement when ``generate`` is given; such a case
-    is dropped if the statement leaks the fix, and is never eligible for the test set.
+    is dropped if the statement leaks the fix, and is never eligible for the test set. When the
+    images don't build or the tests don't run, the PR goes to ``fallback`` if one is given.
     """
     statement = problem_statement(record)
     if statement is None and generate is None:
@@ -269,18 +337,13 @@ def build_fix_case(
     tags, hinted = tag_case(statement, test_patch, interfaces)
     spec.hidden_paths = [p for p in changed_tests if (tree / p).exists()]
 
-    base, agent = write_contexts(spec, out)
-    runtime.build(base, spec.base_tag)
-    runtime.build(agent, spec.agent_tag)
-    task_dir = _task_dir(out / "task", {"test.patch": test_patch, "source.patch": source_patch})
-    before = run_tests(runtime, spec, task_dir, test_files, [("test.patch", ())])
-    after_runs = [
-        run_tests(runtime, spec, task_dir, test_files, [("test.patch", ()), ("source.patch", ())])
-        for _ in range(reruns)
-    ]
-    if before is None or any(run is None for run in after_runs):
-        return _skip(record, "tests did not run")
-    fail_to_pass, pass_to_pass = classify_tests(before, [r for r in after_runs if r is not None])
+    runs = run_states(runtime, spec, out, test_patch, source_patch, test_files, after_runs=reruns)
+    if isinstance(runs, str):
+        if fallback is not None:
+            logger.info("repo=<%s>, pr=<%d>, reason=<%s> | trying the fallback", record.repo, record.number, runs)
+            return fallback(record, statement, source)
+        return _skip(record, runs)
+    fail_to_pass, pass_to_pass = classify_tests(runs[0][0], runs[1])
     if not fail_to_pass:
         return _skip(record, "no test fails before the fix and passes after it")
 

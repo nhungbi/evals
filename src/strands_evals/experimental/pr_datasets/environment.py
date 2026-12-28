@@ -80,6 +80,10 @@ class EnvironmentSpec(BaseModel):
         start_date: Commit date of ``start_sha``; packages uploaded after it are ignored.
         package_dir: Directory of the package's pyproject.toml, relative to the repo root.
         hidden_paths: Repo-relative paths removed from the agent image, e.g. the PR's test files.
+        variant: Set when the tree is ``start_sha`` with changes, e.g. a Change2Task task state, so
+            tasks on the same commit get their own image tags.
+        image_ids: Image ID per tag once built, so a frozen image can be found again.
+        installed: Package versions installed in the test environment, ``name -> version``.
     """
 
     repo: str
@@ -89,14 +93,21 @@ class EnvironmentSpec(BaseModel):
     version: str = "0.0.0"
     python: str = "3.12"
     hidden_paths: list[str] = Field(default_factory=list)
+    variant: str = ""
+    image_ids: dict[str, str] = Field(default_factory=dict)
+    installed: dict[str, str] = Field(default_factory=dict)
 
     @property
     def base_tag(self) -> str:
-        return f"pr-datasets/{self.repo.replace('/', '__').lower()}:{self.start_sha[:12]}-base"
+        return self._tag("base")
 
     @property
     def agent_tag(self) -> str:
-        return f"pr-datasets/{self.repo.replace('/', '__').lower()}:{self.start_sha[:12]}-agent"
+        return self._tag("agent")
+
+    def _tag(self, image: str) -> str:
+        variant = f"-{self.variant.lower()}" if self.variant else ""
+        return f"pr-datasets/{self.repo.replace('/', '__').lower()}:{self.start_sha[:12]}{variant}-{image}"
 
     @property
     def test_command(self) -> str:
@@ -172,7 +183,9 @@ def find_package_dir(tree: Path, candidates: tuple[str, ...] = PACKAGE_DIRS) -> 
     raise FileNotFoundError(f"no pyproject.toml in any of {candidates} under {tree}")
 
 
-def spec_for(clone: Path, repo: str, sha: str, tree: Path, hidden_paths: list[str] | None = None) -> EnvironmentSpec:
+def spec_for(
+    clone: Path, repo: str, sha: str, tree: Path, hidden_paths: list[str] | None = None, variant: str = ""
+) -> EnvironmentSpec:
     package_dir = find_package_dir(tree)
     return EnvironmentSpec(
         repo=repo,
@@ -181,6 +194,7 @@ def spec_for(clone: Path, repo: str, sha: str, tree: Path, hidden_paths: list[st
         package_dir=package_dir,
         version=package_version(clone, sha, package_dir),
         hidden_paths=hidden_paths or [],
+        variant=variant,
     )
 
 
@@ -254,6 +268,45 @@ class ContainerRuntime:
             args += ["-v", f"{source}:{target}:ro"]
         args += [tag, "bash", "-lc", command]
         return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+    def image_id(self, tag: str) -> str:
+        found = subprocess.run(
+            [self.executable, "image", "inspect", "--format", "{{.Id}}", tag],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return found.stdout.strip()
+
+
+def freeze(runtime: ContainerRuntime, spec: EnvironmentSpec) -> None:
+    """Record both image IDs and the test environment's package versions on ``spec`` (in place).
+
+    For cases on a modern base, where the date pin is not the only thing keeping a rebuild the same.
+    """
+    spec.image_ids = {tag: runtime.image_id(tag) for tag in (spec.base_tag, spec.agent_tag)}
+    env = f"hatch-test.py{spec.python}"
+    command = f'cd {shlex.quote(spec.workdir)} && uv pip freeze --python "$(hatch env find {env})/bin/python"'
+    result = runtime.run(spec.base_tag, command)
+    if result.returncode != 0:
+        logger.warning("tag=<%s>, exit=<%d> | could not list installed packages", spec.base_tag, result.returncode)
+        return
+    spec.installed = parse_freeze(result.stdout)
+
+
+def parse_freeze(text: str) -> dict[str, str]:
+    """``name==version`` lines to a dict; editable and URL installs keep the whole requirement as the value."""
+    installed = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, sep, version = line.partition("==")
+        if sep:
+            installed[name.strip()] = version.strip()
+        else:
+            installed[line.split(" @ ", 1)[0].removeprefix("-e ").strip()] = line
+    return installed
 
 
 class EnvironmentCheck(BaseModel):

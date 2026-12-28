@@ -5,9 +5,19 @@ import logging
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Literal
 
-from .environment import ContainerRuntime, check_environment
-from .fix_cases import StatementGenerator, build_fix_case, check_case, judge_fix_case, problem_statement
+from .change2task import build_change2task_case, modern_base
+from .environment import ContainerRuntime, check_environment, ensure_clone
+from .fix_cases import (
+    Fallback,
+    FixCase,
+    StatementGenerator,
+    build_fix_case,
+    check_case,
+    judge_fix_case,
+    problem_statement,
+)
 from .github import GitHubClient
 from .judges import llm_judge
 from .miner import mine_merged_prs
@@ -53,6 +63,17 @@ def main(argv: list[str] | None = None) -> int:
     fix.add_argument(
         "--statement-model",
         help="Bedrock model ID that writes statements for PRs with no linked issue (training cases only)",
+    )
+    fix.add_argument(
+        "--change2task",
+        action="store_true",
+        help="when a pre-merge commit doesn't build or run its tests, undo the PR on a modern base instead "
+        "(L1 patch reversal, then L2 code mapping; L3 needs an agent and is Python-only)",
+    )
+    fix.add_argument(
+        "--modern-ref",
+        default="origin/HEAD",
+        help="git ref to freeze as the Change2Task modern base, resolved once per run (default: the default branch)",
     )
     args = parser.parse_args(argv)
 
@@ -104,14 +125,26 @@ def _fix_cases(args: argparse.Namespace) -> int:
         sys.stderr.write(f"no records with a linked issue for {args.repo} in {args.store}; run `mine` first\n")
         return 1
     runtime = ContainerRuntime(args.runtime)
+    clones, contexts = args.work / "clones", args.work / "contexts"
+    fallback: Fallback | None = None
+    if args.change2task:
+        modern = modern_base(ensure_clone(records[0].repo, clones), args.modern_ref)
+        sys.stdout.write(f"Change2Task modern base: {modern[:12]} ({args.modern_ref})\n")
+
+        def fallback(
+            record: PullRequestRecord, statement: str, source: Literal["issue", "generated"]
+        ) -> FixCase | None:
+            return build_change2task_case(record, statement, source, clones, contexts, runtime, modern_sha=modern)
+
     judges = {model_id: llm_judge(model_id) for model_id in args.judge_model}
     args.out.mkdir(parents=True, exist_ok=True)
-    built = checked = eligible = 0
+    built = checked = eligible = modern_cases = 0
     for record in records:
-        case = build_fix_case(record, args.work / "clones", args.work / "contexts", runtime, generate=generate)
+        case = build_fix_case(record, clones, contexts, runtime, generate=generate, fallback=fallback)
         if case is None:
             continue
         built += 1
+        modern_cases += case.construction != "pre-merge"
         if not check_case(case, runtime):
             continue
         checked += 1
@@ -120,7 +153,8 @@ def _fix_cases(args: argparse.Namespace) -> int:
         eligible += case.test_set_eligible
         (args.out / f"{case.case_id}.json").write_text(case.model_dump_json(indent=2))
     sys.stdout.write(
-        f"{len(records)} PRs: {built} became cases, {checked} passed the reference and empty-patch check"
+        f"{len(records)} PRs: {built} became cases ({modern_cases} through Change2Task),"
+        f" {checked} passed the reference and empty-patch check"
         f" and were saved in {args.out}; {eligible} are eligible for the held-out test set"
         f"{'' if args.judge_model else ' (none without --judge-model)'}\n"
     )

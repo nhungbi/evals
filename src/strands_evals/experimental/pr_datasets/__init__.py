@@ -1,5 +1,6 @@
 """Build coding and code review datasets from merged strands-agents PRs. See plan.md."""
 
+from .change2task import ChangeProfile, ReconstructionRequest, build_change2task_case, modern_base
 from .environment import (
     DENIED_HOSTS,
     ContainerRuntime,
@@ -26,6 +27,7 @@ from .tagger import classify_author, tag_records
 __all__ = [
     "DENIED_HOSTS",
     "Author",
+    "ChangeProfile",
     "AuthorType",
     "Commit",
     "ContainerRuntime",
@@ -33,6 +35,7 @@ __all__ = [
     "EnvironmentSpec",
     "FixCase",
     "FixGrade",
+    "build_change2task_case",
     "build_fix_case",
     "check_case",
     "check_environment",
@@ -42,11 +45,13 @@ __all__ = [
     "IssueComment",
     "LinkedIssue",
     "PullRequestRecord",
+    "ReconstructionRequest",
     "Review",
     "ReviewComment",
     "classify_author",
     "load_records",
     "mine_merged_prs",
+    "modern_base",
     "save_records",
     "tag_records",
 ]
