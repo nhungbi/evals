@@ -80,6 +80,7 @@ pilot repos keep their pytest options and hatch test script in ``pyproject.toml`
 A fix that needs a ``pyproject.toml`` change (a new dependency) therefore fails ``check_case``."""
 
 RERUNS = 3
+GRADING_DIR = Path.home() / ".cache" / "pr-datasets" / "grading"
 
 _JUNIT_MARKER = "=====PR-DATASETS-JUNIT====="
 _APPLY_FAILED = 97
@@ -400,7 +401,9 @@ def grade_fix(case: FixCase, agent_patch: str, runtime: ContainerRuntime, timeou
     patches: list[Patch] = [("test.patch", ())]
     if agent_patch.strip():
         patches.insert(0, ("agent.patch", _protected_paths(agent_patch)))
-    with tempfile.TemporaryDirectory() as tmp:
+    # Under the home directory, which Finch's VM shares on macOS; the system temp directory isn't shared.
+    GRADING_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=GRADING_DIR) as tmp:
         task_dir = _task_dir(Path(tmp) / "task", {"agent.patch": agent_patch, "test.patch": case.test_patch})
         outcomes = run_tests(runtime, case.environment, task_dir, case.test_files, patches, timeout=timeout)
     if outcomes is None:

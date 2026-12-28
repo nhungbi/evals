@@ -115,9 +115,9 @@ def test_run_blocks_denied_hosts_and_mounts_read_only(monkeypatch):
 
     env.ContainerRuntime("finch").run("img", "echo hi", denied_hosts=("github.com",), mounts={Path("/p"): "/patch"})
 
-    assert calls == [
-        ["finch", "run", "--rm", "--add-host=github.com:0.0.0.0", "-v", "/p:/patch:ro", "img", "bash", "-lc", "echo hi"]
-    ]
+    (args,) = calls
+    assert args[:4] == ["finch", "run", "--rm", "--name"] and args[4].startswith("pr-datasets-")
+    assert args[5:] == ["--add-host=github.com:0.0.0.0", "-v", "/p:/patch:ro", "img", "bash", "-lc", "echo hi"]
 
 
 def test_denylist_covers_code_hosts():
@@ -176,3 +176,24 @@ def test_tests_ran_is_false_on_errors():
     check = env.EnvironmentCheck(repo="r", pr=1, start_sha="s", base_exit=0, agent_exit=2)
 
     assert not check.tests_ran
+
+
+def test_run_resolves_mounts_and_removes_a_timed_out_container(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        if args[1] == "run":
+            raise env.subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+        return env.subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(env.subprocess, "run", fake_run)
+    monkeypatch.chdir(tmp_path)
+
+    result = env.ContainerRuntime("docker").run("img", "true", mounts={env.Path("work/task"): "/task"}, timeout=1)
+
+    assert result.returncode == env.TIMED_OUT
+    run_args, rm_args = calls
+    assert f"{(tmp_path / 'work' / 'task').resolve()}:/task:ro" in run_args
+    name = run_args[run_args.index("--name") + 1]
+    assert rm_args == ["docker", "rm", "-f", name]

@@ -13,6 +13,7 @@ full access, since setup is trusted.
 import logging
 import shlex
 import subprocess
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -66,6 +67,9 @@ VERSION_TAGS = {"strands-py": "python/v*", ".": "v*"}
 which a tree without ``.git`` lacks, so the version is passed in as a pretend version."""
 
 REPO_DIR = "/app"
+
+TIMED_OUT = 124
+"""Exit code ``ContainerRuntime.run`` returns when a run timed out, as coreutils ``timeout`` does."""
 
 RUNNER_USER = "runner"
 """Unprivileged account that grading runs tests as, so code under test can't change root-owned files."""
@@ -259,15 +263,25 @@ class ContainerRuntime:
         timeout: float | None = None,
         user: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        """Run ``command`` with bash in a throwaway container; returns the finished process without raising."""
-        args = [self.executable, "run", "--rm"]
+        """Run ``command`` with bash in a throwaway container; returns the finished process without raising.
+
+        Mount sources are made absolute (Docker reads a relative one as a volume name). On ``timeout`` the
+        container is removed, since killing the client leaves it running, and exit code 124 comes back.
+        """
+        name = f"pr-datasets-{uuid.uuid4().hex[:12]}"
+        args = [self.executable, "run", "--rm", "--name", name]
         if user:
             args += ["--user", user]
         args += [f"--add-host={host}:0.0.0.0" for host in denied_hosts]
         for source, target in (mounts or {}).items():
-            args += ["-v", f"{source}:{target}:ro"]
+            args += ["-v", f"{source.resolve()}:{target}:ro"]
         args += [tag, "bash", "-lc", command]
-        return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        try:
+            return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            logger.warning("tag=<%s>, timeout=<%s> | container timed out; removing it", tag, timeout)
+            subprocess.run([self.executable, "rm", "-f", name], capture_output=True)
+            return subprocess.CompletedProcess(args, TIMED_OUT, stdout="", stderr="timed out")
 
     def image_id(self, tag: str) -> str:
         found = subprocess.run(
