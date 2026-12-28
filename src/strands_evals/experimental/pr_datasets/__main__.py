@@ -270,7 +270,7 @@ def _review_cases(args: argparse.Namespace) -> int:
     records = {(r.repo, r.number): r for r in load_records(args.store)}
     call = agent_call(args.model) if args.model else None
     args.out.mkdir(parents=True, exist_ok=True)
-    built = 0
+    built = failed = 0
     for path in sorted(args.labels.glob("*.json")):
         labels = ReviewLabels.model_validate_json(path.read_text())
         record = records.get((labels.repo, labels.pr))
@@ -280,10 +280,18 @@ def _review_cases(args: argparse.Namespace) -> int:
         for case in build_review_cases(labels, record, args.work / "clones"):
             if call is not None:
                 tree = checkout(case, args.work / "clones", args.work / "checkouts" / case.case_id)
-                case.issues = _derive(call, case, tree)
+                try:
+                    case.issues = _derive(call, case, tree)
+                except Exception as error:  # one case's bad issue list or failed call doesn't end the run
+                    logging.warning("case=<%s> | no issue list, skipped: %s", case.case_id, error)
+                    failed += 1
+                    continue
             (args.out / f"{case.case_id}.json").write_text(case.model_dump_json(indent=2))
             built += 1
-    sys.stdout.write(f"saved {built} review cases in {args.out}{'' if call else ' (no issues without --model)'}\n")
+    note = f"; {failed} skipped with no issue list" if failed else ""
+    sys.stdout.write(
+        f"saved {built} review cases in {args.out}{note}{'' if call else ' (no issues without --model)'}\n"
+    )
     return 0
 
 
@@ -304,7 +312,12 @@ def _address_cases(args: argparse.Namespace) -> int:
                 tree = checkout_head(
                     case.repo, case.head_sha, args.work / "clones", args.work / "checkouts" / case.case_id
                 )
-                case.requirements = _checklist(call, case, tree)
+                try:
+                    case.requirements = _checklist(call, case, tree)
+                except Exception as error:  # one case's bad checklist or failed call doesn't end the run
+                    logging.warning("case=<%s> | no checklist, skipped: %s", case.case_id, error)
+                    counts["skipped with no checklist"] += 1
+                    continue
             counts["cases"] += 1
             counts["with resolution tests"] += case.resolution_tests is not None
             for c in [case, *push_back_cases(case)]:

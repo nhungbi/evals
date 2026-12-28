@@ -144,3 +144,12 @@ def test_linked_issues_keep_their_repo():
     record = mine_merged_prs(FakeClient([[node]]), "strands-agents/evals", limit=1)[0]
 
     assert [(i.repo, i.number) for i in record.linked_issues] == [("strands-agents/evals", 9)]
+
+
+def test_a_commit_with_no_author_does_not_stop_the_run():
+    commit = {"commit": {"oid": "c1", "committedDate": "2026-12-01T01:00:00Z", "message": "m", "author": None}}
+    node = _pr(1, ["a.py"], commits=_conn([commit]))
+
+    record = mine_merged_prs(FakeClient([[node]]), "strands-agents/evals", limit=1)[0]
+
+    assert record.commits[0].author_login is None

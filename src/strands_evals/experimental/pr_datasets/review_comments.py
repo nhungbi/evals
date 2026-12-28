@@ -52,6 +52,8 @@ MAX_CANDIDATES = 7
 """Linker candidates per comment: with the status question, 8 questions, the Decisions API's cap."""
 MAX_STATE_CHARS = 60_000
 MAX_CONCURRENT_CALLS = 8
+LABEL_ATTEMPTS = 3
+"""FineCR's screener retries a failed call up to three times in total."""
 KEPT_LINE_MIN_CHARS = 8
 
 CommentKind = Literal["inline", "review", "discussion"]
@@ -723,8 +725,18 @@ async def label_record_async(
     limit = asyncio.Semaphore(MAX_CONCURRENT_CALLS)
 
     async def one(round_: ReviewRound, comment: LabeledComment, labelers: Labelers) -> None:
+        """Tried ``LABEL_ATTEMPTS`` times; a comment that keeps failing is dropped, as FineCR does, not the PR."""
         async with limit:
-            await label_comment(record, round_, comment, clone, labelers, merge, modern)
+            for attempt in range(1, LABEL_ATTEMPTS + 1):
+                try:
+                    await label_comment(record, round_, comment, clone, labelers, merge, modern)
+                    return
+                except Exception as error:  # a throttled or malformed model call, from any backend
+                    logger.warning(
+                        "comment=<%s>, attempt=<%d> | labeling failed: %s", comment.feedback.id, attempt, error
+                    )
+                    comment.actionable = comment.criterion = comment.category = comment.defect = comment.link = None
+            comment.dropped = "labeling failed"
 
     if labelers is not None:
         await asyncio.gather(

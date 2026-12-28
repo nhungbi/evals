@@ -160,7 +160,7 @@ def _to_record(repo: str, node: dict[str, Any]) -> PullRequestRecord:
                 sha=c["commit"]["oid"],
                 committed_at=c["commit"]["committedDate"],
                 message=c["commit"]["message"],
-                author_login=(c["commit"]["author"]["user"] or {}).get("login"),
+                author_login=((c["commit"]["author"] or {}).get("user") or {}).get("login"),
             )
             for c in node["commits"]["nodes"]
         ],

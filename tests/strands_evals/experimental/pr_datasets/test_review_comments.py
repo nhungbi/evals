@@ -349,3 +349,32 @@ def test_step_diffs_cancel_out_main_merged_into_the_pr(tmp_path):
 
 def _changed(diff):
     return [line for line in diff.splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---")]
+
+
+def test_a_comment_whose_labeling_keeps_failing_is_dropped_not_the_pr(pr_clone, monkeypatch):
+    clone, c1, c_b, c2, merge = pr_clone
+    monkeypatch.setattr(rc, "ensure_clone", lambda repo, clones: clone)
+    record = _record(
+        [_commit(c1, 0), _commit(c_b, 30), _commit(c2, 60)],
+        inline=[_inline("h1", REVIEWER, "parse(None) crashes", c1, 10), _inline("h2", REVIEWER, "flaky one", c1, 11)],
+        files=["a.py", "b.py"],
+        merge_sha=merge,
+    )
+    calls = []
+
+    def screen(state, questions):
+        calls.append(state)
+        if _own_text(state) == "flaky one":
+            raise RuntimeError("throttled")
+        return {"actionable": False}
+
+    model = ScriptedModel(screen)
+    labels = rc.label_record(record, clone.parent / "clones", rc.Labelers(model, model, model), modern_ref=None)
+
+    dropped = {c.feedback.id: c.dropped for c in labels.rounds[0].comments}
+    assert dropped == {"h1": "not actionable", "h2": "labeling failed"}
+    assert sum(_own_text(s) == "flaky one" for s in calls) == rc.LABEL_ATTEMPTS
+
+
+def _own_text(state):
+    return state.split("<text>\n", 1)[1].split("\n</text>", 1)[0]
