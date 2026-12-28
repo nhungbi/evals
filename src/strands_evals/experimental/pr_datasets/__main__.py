@@ -7,6 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from .environment import ContainerRuntime, check_environment
+from .fix_cases import build_fix_case, check_case, problem_statement
 from .github import GitHubClient
 from .miner import mine_merged_prs
 from .records import AuthorType, PullRequestRecord
@@ -31,11 +32,22 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--limit", type=int, default=10, help="newest N PRs by merge date")
     check.add_argument("--work", type=Path, required=True, help="directory for clones, build contexts and logs")
     check.add_argument("--runtime", default="docker", help="docker-compatible CLI, e.g. docker or finch")
+    fix = commands.add_parser(
+        "fix-cases", help="build fix-from-issue cases, check each with the reference fix and an empty patch"
+    )
+    fix.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
+    fix.add_argument("--repo", required=True)
+    fix.add_argument("--limit", type=int, default=10, help="newest N PRs by merge date")
+    fix.add_argument("--work", type=Path, required=True, help="directory for clones, build contexts and logs")
+    fix.add_argument("--out", type=Path, required=True, help="directory to save cases in, one JSON file each")
+    fix.add_argument("--runtime", default="docker", help="docker-compatible CLI, e.g. docker or finch")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     if args.command == "env-check":
         return _env_check(args)
+    if args.command == "fix-cases":
+        return _fix_cases(args)
     new = mine_merged_prs(GitHubClient(), args.repo, args.limit, path_prefix=args.path_prefix)
 
     # Retag the whole store so related PRs are linked across runs.
@@ -50,9 +62,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _env_check(args: argparse.Namespace) -> int:
-    records = sorted(
-        (r for r in load_records(args.store) if r.repo == args.repo), key=lambda r: r.merged_at, reverse=True
-    )[: args.limit]
+    records = _newest(args.store, args.repo, args.limit)
     if not records:
         sys.stderr.write(f"no records for {args.repo} in {args.store}; run `mine` first\n")
         return 1
@@ -66,6 +76,34 @@ def _env_check(args: argparse.Namespace) -> int:
         )
     sys.stdout.write(f"tests ran in both images for {ran} of {len(records)} PRs\n")
     return 0 if ran == len(records) else 1
+
+
+def _fix_cases(args: argparse.Namespace) -> int:
+    records = [r for r in _newest(args.store, args.repo, limit=None) if problem_statement(r)][: args.limit]
+    if not records:
+        sys.stderr.write(f"no records with a linked issue for {args.repo} in {args.store}; run `mine` first\n")
+        return 1
+    runtime = ContainerRuntime(args.runtime)
+    args.out.mkdir(parents=True, exist_ok=True)
+    built = checked = 0
+    for record in records:
+        case = build_fix_case(record, args.work / "clones", args.work / "contexts", runtime)
+        if case is None:
+            continue
+        built += 1
+        if check_case(case, runtime):
+            checked += 1
+            (args.out / f"{case.case_id}.json").write_text(case.model_dump_json(indent=2))
+    sys.stdout.write(
+        f"{len(records)} PRs: {built} became cases, {checked} passed the reference and empty-patch check"
+        f" and were saved in {args.out}\n"
+    )
+    return 0
+
+
+def _newest(store: Path, repo: str, limit: int | None) -> list[PullRequestRecord]:
+    records = (r for r in load_records(store) if r.repo == repo)
+    return sorted(records, key=lambda r: r.merged_at, reverse=True)[:limit]
 
 
 def _summary(records: list[PullRequestRecord], out: Path) -> str:

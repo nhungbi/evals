@@ -96,6 +96,8 @@ def test_base_dockerfile_pins_dependencies_by_date():
     assert "WORKDIR /app/strands-py" in dockerfile
     assert "hatch env create hatch-test.py3.12" in dockerfile
     assert "core.hooksPath /dev/null" in dockerfile
+    assert "HATCH_DATA_DIR=/opt/hatch" in dockerfile
+    assert "useradd -m runner && chown -R runner /app /opt/hatch" in dockerfile
 
 
 def test_agent_dockerfile_removes_hidden_paths_and_history():

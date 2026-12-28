@@ -1,0 +1,319 @@
+"""Fix cases (task type 1): build a graded case from a merged PR, and grade an agent's patch.
+
+A PR's diff, limited to the package directory, is split by path into a source patch (the
+answer) and a test patch (the hidden grader). The tests the test patch touches are run in the
+grading image with only the test patch, then three times with both patches: tests that fail
+before and pass in all three runs become fail-to-pass, tests that pass throughout become
+pass-to-pass, and a PR with no fail-to-pass test is dropped (Repo2RLEnv, SWE-bench-Live).
+
+Grading applies only the agent's code changes, never its edits to tests or test config, adds
+the test patch, and runs the tests as an unprivileged user in a fresh container.
+"""
+
+import hashlib
+import logging
+import re
+import shlex
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+from collections.abc import Sequence
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from .environment import (
+    REPO_DIR,
+    RUNNER_USER,
+    ContainerRuntime,
+    EnvironmentSpec,
+    ensure_clone,
+    ensure_commit,
+    export_tree,
+    pre_merge_sha,
+    spec_for,
+    write_contexts,
+)
+from .records import AuthorType, PullRequestRecord
+
+logger = logging.getLogger(__name__)
+
+TEST_PATH = re.compile(r"(?i)(^|/)(tests?|testing|tests_integ|e2e)/|(^|/)(test_[^/]*|[^/]*_test\.py|conftest\.py)$")
+"""Test code: under a tests/testing/e2e directory, or a test module or conftest.
+
+Tighter than SWE-rebench V2's ``(?i)(test(?:ing|s)?|e2e)`` substring rule, which would also
+match source files such as ``latest.py`` or ``pytest_plugin.py``."""
+
+TEST_CONFIG_FILES = frozenset({"conftest.py", "pytest.ini", "tox.ini", "setup.cfg"})
+"""Files the agent may not change for grading, besides test paths: they decide how tests run."""
+
+RERUNS = 3
+
+_JUNIT_MARKER = "=====PR-DATASETS-JUNIT====="
+_APPLY_FAILED = 97
+
+
+class FixCase(BaseModel):
+    """One fix-from-issue case. ``case_id`` and ``problem_statement`` are all the agent sees.
+
+    Attributes:
+        test_files: Repo-relative test modules the test patch touches; run for grading.
+        hidden_paths: Test files that exist at the start commit; removed from the agent image.
+    """
+
+    case_id: str
+    repo: str
+    pr: int
+    start_sha: str
+    problem_statement: str
+    linked_issues: list[int]
+    environment: EnvironmentSpec
+    source_patch: str
+    test_patch: str
+    test_files: list[str]
+    hidden_paths: list[str] = Field(default_factory=list)
+    fail_to_pass: list[str]
+    pass_to_pass: list[str]
+    pr_author_type: AuthorType | None = None
+    merged_at: str
+
+    def agent_view(self) -> dict[str, str]:
+        """The metadata allowlist: everything else (repo, PR number, SHAs, patches, tests) stays with the grader."""
+        return {"case_id": self.case_id, "problem_statement": self.problem_statement}
+
+
+class FixGrade(BaseModel):
+    passed: bool
+    score: float
+    fail_to_pass_passed: int
+    pass_to_pass_passed: int
+    applied: bool = True
+
+
+def case_id(repo: str, pr: int) -> str:
+    return "task_" + hashlib.sha256(f"{repo}#{pr}".encode()).hexdigest()[:12]
+
+
+def is_test_path(path: str) -> bool:
+    return bool(TEST_PATH.search(path))
+
+
+def is_test_module(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+def problem_statement(record: PullRequestRecord) -> str | None:
+    """Title and body of each linked issue in the same repo, or None if the PR links none."""
+    issues = [i for i in record.linked_issues if i.repo == record.repo]
+    if not issues:
+        return None
+    return "\n\n".join(f"{i.title}\n\n{i.body}".strip() for i in issues)
+
+
+def split_diff(clone: Path, start_sha: str, end_sha: str, package_dir: str) -> tuple[str, str, list[str]]:
+    """Split the diff inside ``package_dir`` into (source patch, test patch, changed test paths)."""
+    scope = [] if package_dir == "." else [package_dir]
+    changed = _git(clone, "diff", "--name-only", start_sha, end_sha, "--", *scope).split()
+    tests = [p for p in changed if is_test_path(p)]
+    sources = [p for p in changed if not is_test_path(p)]
+
+    def diff(paths: list[str]) -> str:
+        return _git(clone, "diff", "--binary", start_sha, end_sha, "--", *paths) if paths else ""
+
+    return diff(sources), diff(tests), tests
+
+
+def parse_junit(xml: str) -> dict[str, str]:
+    """Map ``classname::name`` to ``passed``, ``failed`` or ``skipped``."""
+    outcomes: dict[str, str] = {}
+    for case in ET.fromstring(xml).iter("testcase"):
+        test_id = f"{case.get('classname', '')}::{case.get('name', '')}"
+        if case.find("failure") is not None or case.find("error") is not None:
+            outcomes[test_id] = "failed"
+        elif case.find("skipped") is not None:
+            outcomes[test_id] = "skipped"
+        else:
+            outcomes[test_id] = "passed"
+    return outcomes
+
+
+Patch = tuple[str, Sequence[str]]
+"""A patch file name under /task, and the paths to leave out when applying it."""
+
+
+def test_command(spec: EnvironmentSpec, test_files: list[str], patches: list[Patch]) -> str:
+    """Apply ``patches`` in order, run ``test_files``, then print the JUnit XML after a marker line."""
+    applies = [
+        " ".join(["git apply --whitespace=nowarn", *(f"--exclude={shlex.quote(p)}" for p in exclude), f"/task/{name}"])
+        for name, exclude in patches
+    ]
+    prefix = "" if spec.package_dir == "." else f"{spec.package_dir}/"
+    files = " ".join(shlex.quote(f.removeprefix(prefix)) for f in test_files)
+    run = f"hatch test -py {spec.python} -- -p no:cacheprovider --junit-xml=/tmp/results.xml {files}"
+    steps = [f"cd {REPO_DIR}"]
+    if applies:
+        steps.append(f"{{ {' && '.join(applies)} || exit {_APPLY_FAILED}; }}")
+    steps += [f"cd {shlex.quote(spec.workdir)}", f"{{ {run}; echo {_JUNIT_MARKER}; cat /tmp/results.xml; }}"]
+    return " && ".join(steps)
+
+
+def run_tests(
+    runtime: ContainerRuntime,
+    spec: EnvironmentSpec,
+    task_dir: Path,
+    test_files: list[str],
+    patches: list[Patch],
+    timeout: float = 3600,
+) -> dict[str, str] | None:
+    """Outcomes per test in a fresh grading container, or None if a patch didn't apply or no report came back."""
+    result = runtime.run(
+        spec.base_tag,
+        test_command(spec, test_files, patches),
+        mounts={task_dir: "/task"},
+        timeout=timeout,
+        user=RUNNER_USER,
+    )
+    if result.returncode == _APPLY_FAILED or _JUNIT_MARKER not in result.stdout:
+        logger.warning("tag=<%s>, exit=<%d> | no test report", spec.base_tag, result.returncode)
+        return None
+    report = result.stdout.split(_JUNIT_MARKER, 1)[1].strip()
+    try:
+        return parse_junit(report)
+    except ET.ParseError:
+        logger.warning("tag=<%s> | test report is not valid junit xml", spec.base_tag)
+        return None
+
+
+def classify_tests(before: dict[str, str], after_runs: list[dict[str, str]]) -> tuple[list[str], list[str]]:
+    """(fail-to-pass, pass-to-pass); a test must pass in every run after the fix, so flaky tests drop out."""
+    stable = set.intersection(*(set(t for t, o in run.items() if o == "passed") for run in after_runs))
+    fail_to_pass = sorted(t for t in stable if before.get(t) != "passed")
+    pass_to_pass = sorted(t for t in stable if before.get(t) == "passed")
+    return fail_to_pass, pass_to_pass
+
+
+def build_fix_case(
+    record: PullRequestRecord, clones: Path, work: Path, runtime: ContainerRuntime, reruns: int = RERUNS
+) -> FixCase | None:
+    """Build and validate one case, or None with a logged reason when the PR doesn't qualify."""
+    statement = problem_statement(record)
+    if statement is None:
+        return _skip(record, "no linked issue in the same repo")
+    if record.merge_commit_sha is None:
+        return _skip(record, "no merge commit")
+    clone = ensure_clone(record.repo, clones)
+    ensure_commit(clone, record.merge_commit_sha)
+    start = pre_merge_sha(clone, record.merge_commit_sha)
+    out = work / record.repo.replace("/", "__") / f"pr-{record.number}"
+    tree = out / "base" / "repo"
+    if not tree.exists():
+        export_tree(clone, start, tree)
+    spec = spec_for(clone, record.repo, start, tree)
+    source_patch, test_patch, changed_tests = split_diff(clone, start, record.merge_commit_sha, spec.package_dir)
+    if not source_patch or not test_patch:
+        return _skip(record, "needs both a source change and a test change")
+    test_files = [p for p in changed_tests if is_test_module(p) and _exists_after(clone, record.merge_commit_sha, p)]
+    if not test_files:
+        return _skip(record, "test patch touches no test module")
+    spec.hidden_paths = [p for p in changed_tests if (tree / p).exists()]
+
+    base, agent = write_contexts(spec, out)
+    runtime.build(base, spec.base_tag)
+    runtime.build(agent, spec.agent_tag)
+    task_dir = _task_dir(out / "task", {"test.patch": test_patch, "source.patch": source_patch})
+    before = run_tests(runtime, spec, task_dir, test_files, [("test.patch", ())])
+    after_runs = [
+        run_tests(runtime, spec, task_dir, test_files, [("test.patch", ()), ("source.patch", ())])
+        for _ in range(reruns)
+    ]
+    if before is None or any(run is None for run in after_runs):
+        return _skip(record, "tests did not run")
+    fail_to_pass, pass_to_pass = classify_tests(before, [r for r in after_runs if r is not None])
+    if not fail_to_pass:
+        return _skip(record, "no test fails before the fix and passes after it")
+
+    return FixCase(
+        case_id=case_id(record.repo, record.number),
+        repo=record.repo,
+        pr=record.number,
+        start_sha=start,
+        problem_statement=statement,
+        linked_issues=[i.number for i in record.linked_issues],
+        environment=spec,
+        source_patch=source_patch,
+        test_patch=test_patch,
+        test_files=test_files,
+        hidden_paths=spec.hidden_paths,
+        fail_to_pass=fail_to_pass,
+        pass_to_pass=pass_to_pass,
+        pr_author_type=record.author.type,
+        merged_at=record.merged_at.isoformat(),
+    )
+
+
+def grade_fix(case: FixCase, agent_patch: str, runtime: ContainerRuntime, timeout: float = 3600) -> FixGrade:
+    """Grade a patch made in the agent image; ``passed`` is the test-set score, ``score`` the training one.
+
+    The agent's edits to test paths and test config are dropped. ``score`` is the share of
+    fail-to-pass tests now passing times the share of pass-to-pass tests still passing (Repo2RLEnv).
+    """
+    patches: list[Patch] = [("test.patch", ())]
+    if agent_patch.strip():
+        patches.insert(0, ("agent.patch", _protected_paths(agent_patch)))
+    with tempfile.TemporaryDirectory() as tmp:
+        task_dir = _task_dir(Path(tmp) / "task", {"agent.patch": agent_patch, "test.patch": case.test_patch})
+        outcomes = run_tests(runtime, case.environment, task_dir, case.test_files, patches, timeout=timeout)
+    if outcomes is None:
+        return FixGrade(passed=False, score=0.0, fail_to_pass_passed=0, pass_to_pass_passed=0, applied=False)
+    f2p = sum(outcomes.get(t) == "passed" for t in case.fail_to_pass)
+    p2p = sum(outcomes.get(t) == "passed" for t in case.pass_to_pass)
+    score = (f2p / len(case.fail_to_pass)) * (p2p / len(case.pass_to_pass) if case.pass_to_pass else 1.0)
+    return FixGrade(
+        passed=f2p == len(case.fail_to_pass) and p2p == len(case.pass_to_pass),
+        score=score,
+        fail_to_pass_passed=f2p,
+        pass_to_pass_passed=p2p,
+    )
+
+
+def check_case(case: FixCase, runtime: ContainerRuntime) -> bool:
+    """The reference fix must score 1.0 and an empty patch 0 (Repo2RLEnv's check)."""
+    reference, empty = grade_fix(case, case.source_patch, runtime), grade_fix(case, "", runtime)
+    ok = reference.score == 1.0 and empty.score == 0.0
+    if not ok:
+        logger.warning(
+            "case=<%s>, reference=<%s>, empty=<%s> | case failed its check", case.case_id, reference.score, empty.score
+        )
+    return ok
+
+
+def _task_dir(path: Path, files: dict[str, str]) -> Path:
+    """Write the patches the container mounts at /task, readable by the container's unprivileged user."""
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(0o755)
+    for name, text in files.items():
+        (path / name).write_text(text)
+        (path / name).chmod(0o644)
+    return path
+
+
+def _protected_paths(patch: str) -> list[str]:
+    """Paths in ``patch`` that the agent may not change: test paths and test config files."""
+    paths = re.findall(r"^diff --git a/(\S+) b/", patch, flags=re.MULTILINE)
+    return [p for p in paths if is_test_path(p) or p.rsplit("/", 1)[-1] in TEST_CONFIG_FILES]
+
+
+def _exists_after(clone: Path, sha: str, path: str) -> bool:
+    found = subprocess.run(["git", "-C", str(clone), "cat-file", "-e", f"{sha}:{path}"], capture_output=True)
+    return found.returncode == 0
+
+
+def _skip(record: PullRequestRecord, reason: str) -> FixCase | None:
+    """Log why a PR is not a case; returns None so callers can ``return _skip(...)``."""
+    logger.info("repo=<%s>, pr=<%d>, reason=<%s> | skipped", record.repo, record.number, reason)
+    return None
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout

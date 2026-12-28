@@ -7,6 +7,7 @@ from .environment import (
     EnvironmentSpec,
     check_environment,
 )
+from .fix_cases import FixCase, FixGrade, build_fix_case, check_case, grade_fix
 from .github import GitHubClient, GitHubError
 from .miner import mine_merged_prs
 from .records import (
@@ -30,7 +31,12 @@ __all__ = [
     "ContainerRuntime",
     "EnvironmentCheck",
     "EnvironmentSpec",
+    "FixCase",
+    "FixGrade",
+    "build_fix_case",
+    "check_case",
     "check_environment",
+    "grade_fix",
     "GitHubClient",
     "GitHubError",
     "IssueComment",

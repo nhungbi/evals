@@ -1,0 +1,284 @@
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from strands_evals.experimental.pr_datasets import Author, LinkedIssue, PullRequestRecord
+from strands_evals.experimental.pr_datasets import fix_cases as fc
+from strands_evals.experimental.pr_datasets.environment import EnvironmentSpec
+
+NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run([*GIT, "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _junit(**outcomes: str) -> str:
+    cases = []
+    for name, outcome in outcomes.items():
+        inner = {"failed": "<failure/>", "skipped": "<skipped/>", "error": "<error/>"}.get(outcome, "")
+        cases.append(f'<testcase classname="tests.test_a" name="{name}">{inner}</testcase>')
+    return f"<testsuites><testsuite>{''.join(cases)}</testsuite></testsuites>"
+
+
+def _record(issues=((1, "Bug", "It breaks"),), repo="strands-agents/evals", merge_sha="m"):
+    return PullRequestRecord(
+        repo=repo,
+        number=5,
+        url="u",
+        title="fix",
+        body="",
+        author=Author(login="a"),
+        created_at=NOW,
+        merged_at=NOW,
+        base_ref="main",
+        base_sha="b",
+        head_sha="h",
+        merge_commit_sha=merge_sha,
+        linked_issues=[
+            LinkedIssue(repo=r, number=n, title=t, body=b, url="u", created_at=NOW)
+            for n, t, b, *rest in issues
+            for r in [rest[0] if rest else repo]
+        ],
+    )
+
+
+def _spec(package_dir="strands-py"):
+    return EnvironmentSpec(repo="o/r", start_sha="abc", start_date=NOW, package_dir=package_dir)
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("tests/strands/test_agent.py", True),
+        ("strands-py/tests/x/helpers.py", True),
+        ("strands-py/tests_integ/test_x.py", True),
+        ("src/conftest.py", True),
+        ("src/strands/agent_test.py", True),
+        ("src/strands/models/latest.py", False),
+        ("src/strands/pytest_plugin.py", False),
+        ("src/strands/contest.py", False),
+    ],
+)
+def test_is_test_path(path, expected):
+    assert fc.is_test_path(path) is expected
+
+
+def test_is_test_module():
+    assert fc.is_test_module("tests/test_a.py")
+    assert fc.is_test_module("tests/a_test.py")
+    assert not fc.is_test_module("tests/conftest.py")
+    assert not fc.is_test_module("tests/fixtures/data.json")
+
+
+def test_problem_statement_joins_same_repo_issues_only():
+    record = _record(issues=((1, "Bug", "It breaks"), (2, "Other", "x", "other/repo"), (3, "Also", "")))
+
+    assert fc.problem_statement(record) == "Bug\n\nIt breaks\n\nAlso"
+    assert fc.problem_statement(_record(issues=())) is None
+
+
+def test_split_diff_scopes_to_package_and_splits_tests(tmp_path):
+    repo = tmp_path / "r"
+    (repo / "strands-py" / "src").mkdir(parents=True)
+    (repo / "strands-py" / "tests").mkdir()
+    (repo / "strands-ts").mkdir()
+    _git(tmp_path, "init", "-q", str(repo))
+    (repo / "strands-py" / "src" / "a.py").write_text("1\n")
+    (repo / "strands-py" / "tests" / "test_a.py").write_text("1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "start")
+    start = _git(repo, "rev-parse", "HEAD")
+    (repo / "strands-py" / "src" / "a.py").write_text("2\n")
+    (repo / "strands-py" / "tests" / "test_a.py").write_text("2\n")
+    (repo / "strands-ts" / "b.ts").write_text("2\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "fix")
+
+    source, tests, test_paths = fc.split_diff(repo, start, "HEAD", "strands-py")
+
+    assert "strands-py/src/a.py" in source and "test_a.py" not in source and "b.ts" not in source
+    assert "strands-py/tests/test_a.py" in tests and "src/a.py" not in tests
+    assert test_paths == ["strands-py/tests/test_a.py"]
+
+
+def test_parse_junit():
+    assert fc.parse_junit(_junit(a="passed", b="failed", c="skipped", d="error")) == {
+        "tests.test_a::a": "passed",
+        "tests.test_a::b": "failed",
+        "tests.test_a::c": "skipped",
+        "tests.test_a::d": "failed",
+    }
+
+
+def test_classify_tests_needs_every_run_after_to_pass():
+    before = {"new_fail": "failed", "keep": "passed", "flaky": "failed"}
+    after = [
+        {"new_fail": "passed", "keep": "passed", "flaky": "passed", "added": "passed"},
+        {"new_fail": "passed", "keep": "passed", "flaky": "failed", "added": "passed"},
+    ]
+
+    assert fc.classify_tests(before, after) == (["added", "new_fail"], ["keep"])
+
+
+def test_test_command_applies_in_order_with_excludes_and_strips_the_package_prefix():
+    command = fc.test_command(
+        _spec(), ["strands-py/tests/test a.py"], [("agent.patch", ["tests/x.py"]), ("test.patch", ())]
+    )
+
+    assert command.startswith("cd /app && { git apply --whitespace=nowarn --exclude=tests/x.py /task/agent.patch")
+    assert "&& git apply --whitespace=nowarn /task/test.patch || exit 97; }" in command
+    assert "cd /app/strands-py && { hatch test -py 3.12 -- -p no:cacheprovider" in command
+    assert "--junit-xml=/tmp/results.xml 'tests/test a.py'; echo =====PR-DATASETS-JUNIT=====" in command
+
+
+def test_protected_paths_are_test_paths_and_test_config():
+    patch = "\n".join(
+        f"diff --git a/{p} b/{p}" for p in ["src/a.py", "tests/test_a.py", "pytest.ini", "strands-py/tox.ini"]
+    )
+
+    assert fc._protected_paths(patch) == ["tests/test_a.py", "pytest.ini", "strands-py/tox.ini"]
+
+
+class FakeRuntime:
+    """Returns JUnit reports in order, one per run; ``None`` means the run printed no report."""
+
+    def __init__(self, reports):
+        self.reports = list(reports)
+        self.runs = []
+        self.built = []
+
+    def build(self, context, tag):
+        self.built.append(tag)
+
+    def run(self, tag, command, mounts=None, timeout=None, user=None, **kwargs):
+        task = next(iter(mounts))
+        self.runs.append(
+            {"tag": tag, "command": command, "user": user, "files": sorted(p.name for p in task.iterdir())}
+        )
+        report = self.reports.pop(0)
+        stdout = "" if report is None else f"log\n{fc._JUNIT_MARKER}\n{report}"
+        return subprocess.CompletedProcess([], 1, stdout=stdout, stderr="")
+
+
+def _case(**overrides):
+    values = {
+        "case_id": "task_x",
+        "repo": "o/r",
+        "pr": 5,
+        "start_sha": "abc",
+        "problem_statement": "Bug",
+        "linked_issues": [1],
+        "environment": _spec("."),
+        "source_patch": "diff --git a/src/a.py b/src/a.py\n",
+        "test_patch": "diff --git a/tests/test_a.py b/tests/test_a.py\n",
+        "test_files": ["tests/test_a.py"],
+        "fail_to_pass": ["tests.test_a::f1", "tests.test_a::f2"],
+        "pass_to_pass": ["tests.test_a::p1", "tests.test_a::p2"],
+        "merged_at": NOW.isoformat(),
+    }
+    values.update(overrides)
+    return fc.FixCase(**values)
+
+
+def test_grade_fix_scores_pass_fail_and_partial_credit():
+    runtime = FakeRuntime([_junit(f1="passed", f2="failed", p1="passed", p2="passed")])
+
+    grade = fc.grade_fix(
+        _case(), "diff --git a/src/a.py b/src/a.py\ndiff --git a/tests/test_a.py b/tests/test_a.py\n", runtime
+    )
+
+    assert (grade.passed, grade.score, grade.fail_to_pass_passed, grade.pass_to_pass_passed) == (False, 0.5, 1, 2)
+    run = runtime.runs[0]
+    assert run["user"] == "runner" and run["files"] == ["agent.patch", "test.patch"]
+    assert "--exclude=tests/test_a.py /task/agent.patch" in run["command"]
+
+
+def test_grade_fix_with_an_empty_patch_applies_only_the_tests():
+    runtime = FakeRuntime([_junit(f1="failed", f2="failed", p1="passed", p2="passed")])
+
+    grade = fc.grade_fix(_case(), "", runtime)
+
+    assert grade.score == 0.0
+    assert "/task/agent.patch" not in runtime.runs[0]["command"]
+
+
+def test_grade_fix_without_a_report_is_not_applied():
+    grade = fc.grade_fix(_case(), "x", FakeRuntime([None]))
+
+    assert (grade.applied, grade.score) == (False, 0.0)
+
+
+def test_check_case_needs_reference_one_and_empty_zero():
+    full = _junit(f1="passed", f2="passed", p1="passed", p2="passed")
+    empty = _junit(f1="failed", f2="failed", p1="passed", p2="passed")
+
+    assert fc.check_case(_case(), FakeRuntime([full, empty]))
+    assert not fc.check_case(_case(), FakeRuntime([full, full]))
+
+
+def test_agent_view_is_the_allowlist():
+    assert _case().agent_view() == {"case_id": "task_x", "problem_statement": "Bug"}
+    assert fc.case_id("o/r", 5) == fc.case_id("o/r", 5) != fc.case_id("o/r", 6)
+    assert fc.case_id("o/r", 5).startswith("task_") and "5" not in fc.case_id("o/r", 5)[5:6]
+
+
+@pytest.fixture
+def pr_clone(tmp_path):
+    """Start commit, then a PR that fixes src/a.py and adds a test, merged with a merge commit."""
+    repo = tmp_path / "clone"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / "pyproject.toml").write_text("[project]\nname='x'\n")
+    (repo / "src" / "a.py").write_text("bug\n")
+    (repo / "tests" / "test_a.py").write_text("old\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "start")
+    _git(repo, "checkout", "-q", "-b", "pr")
+    (repo / "src" / "a.py").write_text("fixed\n")
+    (repo / "tests" / "test_a.py").write_text("new\n")
+    _git(repo, "commit", "-q", "-am", "fix")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+    return repo
+
+
+def test_build_fix_case_validates_and_hides_changed_tests(pr_clone, tmp_path, monkeypatch):
+    monkeypatch.setattr(fc, "ensure_clone", lambda repo, clones: pr_clone)
+    record = _record(merge_sha=_git(pr_clone, "rev-parse", "HEAD"))
+    before = _junit(old="passed", new="failed")
+    after = _junit(old="passed", new="passed")
+    runtime = FakeRuntime([before, after, after, after])
+
+    case = fc.build_fix_case(record, tmp_path / "clones", tmp_path / "work", runtime)
+
+    assert case is not None
+    assert (case.fail_to_pass, case.pass_to_pass) == (["tests.test_a::new"], ["tests.test_a::old"])
+    assert case.test_files == ["tests/test_a.py"] and case.hidden_paths == ["tests/test_a.py"]
+    assert "src/a.py" in case.source_patch and "tests/test_a.py" in case.test_patch
+    assert case.start_sha == _git(pr_clone, "rev-parse", "HEAD^1")
+    assert len(runtime.built) == 2 and len(runtime.runs) == 4
+    assert (
+        "rm -rf -- tests/test_a.py"
+        in (tmp_path / "work" / "strands-agents__evals" / "pr-5" / "agent" / "Dockerfile").read_text()
+    )
+
+
+def test_build_fix_case_drops_a_pr_with_no_fail_to_pass(pr_clone, tmp_path, monkeypatch):
+    monkeypatch.setattr(fc, "ensure_clone", lambda repo, clones: pr_clone)
+    record = _record(merge_sha=_git(pr_clone, "rev-parse", "HEAD"))
+    same = _junit(old="passed", new="passed")
+
+    assert fc.build_fix_case(record, tmp_path / "c", tmp_path / "w", FakeRuntime([same] * 4)) is None
+
+
+def test_build_fix_case_skips_without_issue_or_merge_commit(tmp_path):
+    runtime = FakeRuntime([])
+
+    assert fc.build_fix_case(_record(issues=()), tmp_path, tmp_path, runtime) is None
+    assert fc.build_fix_case(_record(merge_sha=None), tmp_path, tmp_path, runtime) is None
+    assert runtime.runs == []

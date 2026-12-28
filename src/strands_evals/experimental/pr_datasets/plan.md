@@ -180,6 +180,29 @@ Checked without containers (2026-12-28), by running the same steps on the host: 
 4. Fix grader with pass/fail and partial credit.
 5. Done when: the reference fix scores 1.0 and a do-nothing agent scores 0 on every case (Repo2RLEnv's check, row 9), and one Strandly run is graded.
 
+Status: code done in `fix_cases.py`, run with:
+
+    python -m strands_evals.experimental.pr_datasets fix-cases --store DIR --repo REPO --limit 10 --work WORK --out CASES [--runtime finch]
+
+It takes the newest PRs with a same-repo linked issue, builds and validates a case for each, runs the reference-fix and empty-patch check, and saves the cases that pass it.
+
+How it works:
+- **Diff split:** the PR's diff from the pre-merge commit to the merge commit, limited to the package directory, split by path. A test path is under a `tests`/`testing`/`tests_integ`/`e2e` directory, or a `test_*`, `*_test.py` or `conftest.py` file. That's tighter than SWE-rebench V2's substring rule, which would also catch `latest.py`.
+- **Problem statement:** title and body of each linked issue in the same repo. PRs without one are skipped for now.
+- **Validation:** in the grading image, run the test modules the test patch touches with only the test patch, then 3 times with both patches. Fail-to-pass tests fail before and pass in all 3 runs; pass-to-pass tests pass throughout. A PR with no fail-to-pass test is dropped.
+- **Hidden paths:** changed test files that already exist at the start commit are removed from the agent image (as SWE-Bench Pro Verified does).
+- **Agent view:** `FixCase.agent_view()` is the metadata allowlist: a hashed `case_id` (`task_` + 12 hex characters of SHA-256 of repo and PR number) and the problem statement. Repo, PR number, SHAs, patches and test names stay with the grader.
+- **Grading:** a fresh grading container, the agent's patch minus any edits to test paths or test config (`conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`), then the test patch, then the test modules as the unprivileged `runner` user. `passed` (every fail-to-pass and pass-to-pass test passes) is the test-set score; `score` (share of fail-to-pass passing times share of pass-to-pass passing) is the training score.
+
+Checked without containers (2026-12-28), by running the same commands on the host: evals #728 (4 fail-to-pass, 22 pass-to-pass), evals #717 (2, 16), harness-sdk #7203 (6, 293) and harness-sdk #7150 (2, 113) all became cases, and on each the reference fix scored 1.0 and an empty patch 0.0.
+
+Not done yet:
+- **Mutant check:** Repo2RLEnv scores faked passes 0 with a mutant check. I haven't read its source, so it isn't built.
+- **A graded Strandly run:** needs an agent harness that works in the agent image and returns a patch.
+- **The container run itself:** needs Docker or Finch, as in Phase 2.
+
+Noticed: the `[PORT]` issues in harness-sdk (e.g. #7150) describe a change already made in the TypeScript SDK and link to it, so the statement can point at the answer. Phase 4's clarity and leak judges should check for this.
+
 **Phase 4: Fix-case quality**
 1. Three fix-case judges, measured against SWE-bench Verified's 1,699 human labels.
 2. B1, B2, B3 tags and interface hints for public API.

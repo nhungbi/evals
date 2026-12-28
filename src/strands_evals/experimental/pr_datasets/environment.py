@@ -67,6 +67,9 @@ which a tree without ``.git`` lacks, so the version is passed in as a pretend ve
 
 REPO_DIR = "/app"
 
+RUNNER_USER = "runner"
+"""Unprivileged account that grading runs tests as, so code under test can't change root-owned files."""
+
 _GIT_IDENTITY = "-c user.name=pr-datasets -c user.email=pr-datasets@localhost"
 
 
@@ -186,12 +189,14 @@ def base_dockerfile(spec: EnvironmentSpec) -> str:
 FROM python:{spec.python}-slim
 RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
 ENV UV_EXCLUDE_NEWER={spec.start_date.isoformat()} PIP_DISABLE_PIP_VERSION_CHECK=1 \\
-    SETUPTOOLS_SCM_PRETEND_VERSION={spec.version} VCS_VERSIONING_PRETEND_VERSION={spec.version}
+    SETUPTOOLS_SCM_PRETEND_VERSION={spec.version} VCS_VERSIONING_PRETEND_VERSION={spec.version} \\
+    HATCH_DATA_DIR=/opt/hatch
 RUN pip install --no-cache-dir uv && uv pip install --system hatch
 COPY repo {REPO_DIR}
 WORKDIR {spec.workdir}
 RUN hatch env create hatch-test.py{spec.python}
 RUN {_fresh_commit()}
+RUN useradd -m {RUNNER_USER} && chown -R {RUNNER_USER} {REPO_DIR} /opt/hatch
 """
 
 
@@ -199,7 +204,7 @@ def agent_dockerfile(spec: EnvironmentSpec) -> str:
     remove = f"rm -rf -- {' '.join(shlex.quote(p) for p in spec.hidden_paths)} && " if spec.hidden_paths else ""
     return f"""\
 FROM {spec.base_tag}
-RUN cd {REPO_DIR} && {remove}rm -rf .git && {_fresh_commit()}
+RUN cd {REPO_DIR} && {remove}rm -rf .git && {_fresh_commit()} && chown -R {RUNNER_USER} {REPO_DIR}
 """
 
 
@@ -238,9 +243,12 @@ class ContainerRuntime:
         denied_hosts: tuple[str, ...] = DENIED_HOSTS,
         mounts: dict[Path, str] | None = None,
         timeout: float | None = None,
+        user: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """Run ``command`` with bash in a throwaway container; returns the finished process without raising."""
         args = [self.executable, "run", "--rm"]
+        if user:
+            args += ["--user", user]
         args += [f"--add-host={host}:0.0.0.0" for host in denied_hosts]
         for source, target in (mounts or {}).items():
             args += ["-v", f"{source}:{target}:ro"]
