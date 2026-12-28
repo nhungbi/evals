@@ -4,9 +4,11 @@ from pathlib import Path
 
 import pytest
 
-from strands_evals.experimental.pr_datasets import Author, LinkedIssue, PullRequestRecord
+from strands_evals.experimental.pr_datasets import Author, AuthorType, LinkedIssue, PullRequestRecord
 from strands_evals.experimental.pr_datasets import fix_cases as fc
 from strands_evals.experimental.pr_datasets.environment import EnvironmentSpec
+from strands_evals.experimental.pr_datasets.judges import JudgeVerdict
+from strands_evals.experimental.pr_datasets.quality import Interface
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
@@ -222,6 +224,22 @@ def test_check_case_needs_reference_one_and_empty_zero():
 
 def test_agent_view_is_the_allowlist():
     assert _case().agent_view() == {"case_id": "task_x", "problem_statement": "Bug"}
+    hinted = _case(
+        hinted_interfaces=[Interface(kind="Function", qualname="mget", path="src/db.py", signature="mget(k)")]
+    )
+    assert hinted.agent_view()["interfaces"] == "Type: Function\nName: mget\nPath: src/db.py\nSignature: mget(k)"
+
+
+def test_test_set_eligibility():
+    ok = [JudgeVerdict(issue_clarity=0, test_scope=1, reason="r")] * 3
+
+    assert _case(judge_verdicts=ok).test_set_eligible
+    assert not _case().test_set_eligible
+    assert not _case(judge_verdicts=ok, statement_source="generated").test_set_eligible
+    assert not _case(judge_verdicts=ok, tags=["B2", "B2-private"]).test_set_eligible
+    assert not _case(judge_verdicts=ok, tags=["port"]).test_set_eligible
+    assert not _case(judge_verdicts=ok, pr_author_type=AuthorType.STRANDLY).test_set_eligible
+    assert _case(judge_verdicts=ok, tags=["B2", "B3"]).test_set_eligible
     assert fc.case_id("o/r", 5) == fc.case_id("o/r", 5) != fc.case_id("o/r", 6)
     assert fc.case_id("o/r", 5).startswith("task_") and "5" not in fc.case_id("o/r", 5)[5:6]
 
@@ -274,6 +292,20 @@ def test_build_fix_case_drops_a_pr_with_no_fail_to_pass(pr_clone, tmp_path, monk
     same = _junit(old="passed", new="passed")
 
     assert fc.build_fix_case(record, tmp_path / "c", tmp_path / "w", FakeRuntime([same] * 4)) is None
+
+
+def test_build_fix_case_generates_a_statement_without_an_issue_and_drops_leaks(pr_clone, tmp_path, monkeypatch):
+    monkeypatch.setattr(fc, "ensure_clone", lambda repo, clones: pr_clone)
+    record = _record(issues=(), merge_sha=_git(pr_clone, "rev-parse", "HEAD"))
+    before, after = _junit(old="passed", new="failed"), _junit(old="passed", new="passed")
+
+    case = fc.build_fix_case(
+        record, tmp_path / "c", tmp_path / "w", FakeRuntime([before] + [after] * 3), generate=lambda r, p: "It breaks"
+    )
+    leaked = fc.build_fix_case(record, tmp_path / "c", tmp_path / "w2", FakeRuntime([]), generate=lambda r, p: "a.py")
+
+    assert case is not None and case.statement_source == "generated" and not case.test_set_eligible
+    assert leaked is None
 
 
 def test_build_fix_case_skips_without_issue_or_merge_commit(tmp_path):

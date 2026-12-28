@@ -7,10 +7,11 @@ from collections import Counter
 from pathlib import Path
 
 from .environment import ContainerRuntime, check_environment
-from .fix_cases import build_fix_case, check_case, problem_statement
+from .fix_cases import StatementGenerator, build_fix_case, check_case, judge_fix_case, problem_statement
 from .github import GitHubClient
 from .miner import mine_merged_prs
 from .records import AuthorType, PullRequestRecord
+from .statements import generate_statement
 from .store import load_records, save_records
 from .tagger import tag_records
 
@@ -41,6 +42,16 @@ def main(argv: list[str] | None = None) -> int:
     fix.add_argument("--work", type=Path, required=True, help="directory for clones, build contexts and logs")
     fix.add_argument("--out", type=Path, required=True, help="directory to save cases in, one JSON file each")
     fix.add_argument("--runtime", default="docker", help="docker-compatible CLI, e.g. docker or finch")
+    fix.add_argument(
+        "--judge-model",
+        action="append",
+        default=[],
+        help="Bedrock model ID for a clarity and test-scope judge; repeat for each judge (three in the plan)",
+    )
+    fix.add_argument(
+        "--statement-model",
+        help="Bedrock model ID that writes statements for PRs with no linked issue (training cases only)",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -79,24 +90,36 @@ def _env_check(args: argparse.Namespace) -> int:
 
 
 def _fix_cases(args: argparse.Namespace) -> int:
-    records = [r for r in _newest(args.store, args.repo, limit=None) if problem_statement(r)][: args.limit]
+    generate: StatementGenerator | None = None
+    if args.statement_model:
+
+        def generate(record: PullRequestRecord, source_patch: str) -> str:
+            return generate_statement(record.title, record.body, source_patch, args.statement_model)
+
+    records = [r for r in _newest(args.store, args.repo, limit=None) if args.statement_model or problem_statement(r)]
+    records = records[: args.limit]
     if not records:
         sys.stderr.write(f"no records with a linked issue for {args.repo} in {args.store}; run `mine` first\n")
         return 1
     runtime = ContainerRuntime(args.runtime)
     args.out.mkdir(parents=True, exist_ok=True)
-    built = checked = 0
+    built = checked = eligible = 0
     for record in records:
-        case = build_fix_case(record, args.work / "clones", args.work / "contexts", runtime)
+        case = build_fix_case(record, args.work / "clones", args.work / "contexts", runtime, generate=generate)
         if case is None:
             continue
         built += 1
-        if check_case(case, runtime):
-            checked += 1
-            (args.out / f"{case.case_id}.json").write_text(case.model_dump_json(indent=2))
+        if not check_case(case, runtime):
+            continue
+        checked += 1
+        if args.judge_model:
+            judge_fix_case(case, args.judge_model)
+        eligible += case.test_set_eligible
+        (args.out / f"{case.case_id}.json").write_text(case.model_dump_json(indent=2))
     sys.stdout.write(
         f"{len(records)} PRs: {built} became cases, {checked} passed the reference and empty-patch check"
-        f" and were saved in {args.out}\n"
+        f" and were saved in {args.out}; {eligible} are eligible for the held-out test set"
+        f"{'' if args.judge_model else ' (none without --judge-model)'}\n"
     )
     return 0
 

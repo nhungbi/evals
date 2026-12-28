@@ -17,10 +17,12 @@ import shlex
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
+from strands.models.model import Model
 
 from .environment import (
     REPO_DIR,
@@ -34,7 +36,10 @@ from .environment import (
     spec_for,
     write_contexts,
 )
+from .judges import JudgeVerdict, judge_case, passes
+from .quality import B2_PRIVATE, PORT, Interface, changed_interfaces, interface_hint, tag_case
 from .records import AuthorType, PullRequestRecord
+from .statements import find_leaks
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +59,7 @@ _APPLY_FAILED = 97
 
 
 class FixCase(BaseModel):
-    """One fix-from-issue case. ``case_id`` and ``problem_statement`` are all the agent sees.
+    """One fix-from-issue case. The agent sees only ``agent_view()``: the case ID, statement and any interface hint.
 
     Attributes:
         test_files: Repo-relative test modules the test patch touches; run for grading.
@@ -76,10 +81,35 @@ class FixCase(BaseModel):
     pass_to_pass: list[str]
     pr_author_type: AuthorType | None = None
     merged_at: str
+    statement_source: Literal["issue", "generated"] = "issue"
+    tags: list[str] = Field(default_factory=list)
+    hinted_interfaces: list[Interface] = Field(default_factory=list)
+    judge_verdicts: list[JudgeVerdict] = Field(default_factory=list)
+
+    @property
+    def interface_hint(self) -> str | None:
+        return interface_hint(self.hinted_interfaces)
+
+    @property
+    def test_set_eligible(self) -> bool:
+        """Held-out test set: an issue statement, all judges pass, no private-name tests, not a port, not by Strandly.
+
+        Leaving out ``port`` cases is Kiro's rule: their statement links to the other SDK's change.
+        """
+        return (
+            self.statement_source == "issue"
+            and passes(self.judge_verdicts, unanimous=True)
+            and B2_PRIVATE not in self.tags
+            and PORT not in self.tags
+            and self.pr_author_type != AuthorType.STRANDLY
+        )
 
     def agent_view(self) -> dict[str, str]:
         """The metadata allowlist: everything else (repo, PR number, SHAs, patches, tests) stays with the grader."""
-        return {"case_id": self.case_id, "problem_statement": self.problem_statement}
+        view = {"case_id": self.case_id, "problem_statement": self.problem_statement}
+        if hint := self.interface_hint:
+            view["interfaces"] = hint
+        return view
 
 
 class FixGrade(BaseModel):
@@ -193,12 +223,25 @@ def classify_tests(before: dict[str, str], after_runs: list[dict[str, str]]) -> 
     return fail_to_pass, pass_to_pass
 
 
+StatementGenerator = Callable[[PullRequestRecord, str], str]
+"""Writes a problem statement from a PR and its source patch, e.g. wrapping ``statements.generate_statement``."""
+
+
 def build_fix_case(
-    record: PullRequestRecord, clones: Path, work: Path, runtime: ContainerRuntime, reruns: int = RERUNS
+    record: PullRequestRecord,
+    clones: Path,
+    work: Path,
+    runtime: ContainerRuntime,
+    reruns: int = RERUNS,
+    generate: StatementGenerator | None = None,
 ) -> FixCase | None:
-    """Build and validate one case, or None with a logged reason when the PR doesn't qualify."""
+    """Build and validate one case, or None with a logged reason when the PR doesn't qualify.
+
+    A PR with no linked issue gets a generated statement when ``generate`` is given; such a case
+    is dropped if the statement leaks the fix, and is never eligible for the test set.
+    """
     statement = problem_statement(record)
-    if statement is None:
+    if statement is None and generate is None:
         return _skip(record, "no linked issue in the same repo")
     if record.merge_commit_sha is None:
         return _skip(record, "no merge commit")
@@ -216,6 +259,15 @@ def build_fix_case(
     test_files = [p for p in changed_tests if is_test_module(p) and _exists_after(clone, record.merge_commit_sha, p)]
     if not test_files:
         return _skip(record, "test patch touches no test module")
+    source_paths = re.findall(r"^diff --git a/(\S+) b/", source_patch, flags=re.MULTILINE)
+    interfaces = changed_interfaces(clone, start, record.merge_commit_sha, source_paths)
+    source: Literal["issue", "generated"] = "issue"
+    if statement is None:
+        assert generate is not None
+        statement, source = generate(record, source_patch), "generated"
+        if leaks := find_leaks(statement, source_patch, interfaces):
+            return _skip(record, f"generated statement leaks the fix: {[leak.text for leak in leaks]}")
+    tags, hinted = tag_case(statement, test_patch, interfaces)
     spec.hidden_paths = [p for p in changed_tests if (tree / p).exists()]
 
     base, agent = write_contexts(spec, out)
@@ -249,7 +301,16 @@ def build_fix_case(
         pass_to_pass=pass_to_pass,
         pr_author_type=record.author.type,
         merged_at=record.merged_at.isoformat(),
+        statement_source=source,
+        tags=tags,
+        hinted_interfaces=hinted,
     )
+
+
+def judge_fix_case(case: FixCase, models: list[Model | str]) -> FixCase:
+    """Add one verdict per judge model to ``case`` (in place) and return it."""
+    case.judge_verdicts = judge_case(case.problem_statement, case.source_patch, case.test_patch, models)
+    return case
 
 
 def grade_fix(case: FixCase, agent_patch: str, runtime: ContainerRuntime, timeout: float = 3600) -> FixGrade:

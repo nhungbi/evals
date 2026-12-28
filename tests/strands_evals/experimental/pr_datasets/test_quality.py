@@ -1,0 +1,137 @@
+import subprocess
+from pathlib import Path
+
+from strands_evals.experimental.pr_datasets.judges import JudgeVerdict, calibrate, load_verified_labels, passes
+from strands_evals.experimental.pr_datasets.leakage import find_lookups
+from strands_evals.experimental.pr_datasets.quality import (
+    B2,
+    B2_PRIVATE,
+    B3,
+    PORT,
+    Interface,
+    changed_interfaces,
+    interface_hint,
+    tag_case,
+)
+from strands_evals.experimental.pr_datasets.statements import find_leaks
+from strands_evals.types.trace import ToolCall
+
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run([*GIT, "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_changed_interfaces_finds_new_and_resigned_definitions(tmp_path):
+    repo = tmp_path / "r"
+    _git(tmp_path, "init", "-q", str(repo))
+    (repo / "m.py").write_text("def keep(a):\n    pass\n\ndef change(a):\n    pass\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "a")
+    start = _git(repo, "rev-parse", "HEAD")
+    (repo / "m.py").write_text(
+        "def keep(a):\n    return 1\n\n"
+        "def change(a, b=2) -> int:\n    pass\n\n"
+        "class New:\n    def _help(self):\n        pass\n"
+    )
+    _git(repo, "commit", "-q", "-am", "b")
+
+    found = changed_interfaces(repo, start, "HEAD", ["m.py", "README.md"])
+
+    assert [(i.kind, i.qualname, i.signature) for i in found] == [
+        ("Function", "change", "change(a, b=2) -> int"),
+        ("Class", "New", "class New"),
+        ("Method", "New._help", "_help(self)"),
+    ]
+
+
+def _iface(qualname, path="src/strands/agent.py"):
+    return Interface(kind="Method", qualname=qualname, path=path, signature=f"{qualname}(x)")
+
+
+def test_tag_case_hints_public_unstated_names_and_flags_private_ones():
+    test_patch = "+    assert agent.get_many(['a']) == []\n+    assert agent._cache == {}\n+    agent.stated()\n"
+    interfaces = [_iface("Agent.get_many"), _iface("Agent._cache"), _iface("Agent.stated"), _iface("Agent.unused")]
+
+    tags, hinted = tag_case("Agent.stated() should work", test_patch, interfaces)
+
+    assert tags == [B2, B2_PRIVATE]
+    assert [i.qualname for i in hinted] == ["Agent.get_many"]
+    assert "Name: Agent.get_many\nPath: src/strands/agent.py" in interface_hint(hinted)
+    assert interface_hint([]) is None
+
+
+def test_private_module_makes_an_interface_private():
+    assert not _iface("load", path="src/strands/models/_model_info.py").public
+    assert _iface("load").public
+
+
+def test_tag_case_flags_links_and_ports():
+    assert tag_case("See https://example.com/x", "", [])[0] == [B3]
+    assert tag_case("Parent: #1659", "", [])[0] == [B3]
+    assert tag_case("[PORT] Structured URL elicitation (TS→Py)", "", [])[0] == [PORT]
+    assert tag_case("### Steps\nIt fails", "", [])[0] == []
+
+
+def test_find_leaks():
+    patch = (
+        "diff --git a/src/strands/_cache.py b/src/strands/_cache.py\n"
+        "+        return self._store.get(key) or default_value\n"
+    )
+    statement = "In _cache.py, _evict runs too often; fix: return self._store.get(key) or default_value"
+
+    leaks = find_leaks(statement, patch, [_iface("_evict", path="src/strands/_cache.py")])
+
+    assert [(leak.kind, leak.text) for leak in leaks] == [
+        ("file", "_cache.py"),
+        ("private_name", "_evict"),
+        ("code", "return self._store.get(key) or default_value"),
+    ]
+    assert find_leaks("The cache evicts entries too early.", patch, []) == []
+
+
+def test_find_lookups():
+    calls = [
+        ToolCall(name="shell", arguments={"command": "grep -rn foo src"}),
+        ToolCall(name="http", arguments={"url": "https://raw.githubusercontent.com/o/r/main/a.py"}),
+        ToolCall(name="search", arguments={"query": "strands-agents/evals#728 fix"}),
+        ToolCall(name="shell", arguments={"command": "git log --all --oneline"}),
+        ToolCall(name="shell", arguments={"command": "cd /app && gh pr view 728"}),
+        ToolCall(name="http", arguments={"url": "https://docs.python.org/3/library/ast.html"}),
+    ]
+
+    assert find_lookups(calls, "strands-agents/evals", 728) == [
+        (1, "web", "raw.githubusercontent.com"),
+        (2, "web", "strands-agents/evals#728"),
+        (3, "future_commit", "git log --all"),
+        (4, "future_commit", "gh pr"),
+    ]
+
+
+def _verdict(clarity, scope):
+    return JudgeVerdict(issue_clarity=clarity, test_scope=scope, reason="r")
+
+
+def test_passes_unanimous_or_majority():
+    verdicts = [_verdict(0, 1), _verdict(1, 0), _verdict(2, 0)]
+
+    assert not passes(verdicts, unanimous=True)
+    assert passes(verdicts, unanimous=False)
+    assert not passes([], unanimous=False)
+
+
+def test_calibrate_against_human_labels(tmp_path):
+    csv_path = tmp_path / "labels.csv"
+    csv_path.write_text(
+        "instance_id,underspecified,false_negative,filter_out\n"
+        "a,0.0,0.0,False\nb,2.0,0.0,True\nc,0.0,3.0,True\nd,1.0,1.0,False\n"
+    )
+    labels = load_verified_labels(csv_path)
+    rows = [{"instance_id": i, "problem_statement": i, "patch": "", "test_patch": ""} for i in "abcdz"]
+    rejects = {"b", "d"}
+
+    result = calibrate(rows, labels, lambda s, p, t: [_verdict(3 if s in rejects else 0, 0)])
+
+    assert (result.examples, result.true_rejections, result.false_rejections, result.missed_flaws) == (4, 1, 1, 1)
+    assert (result.precision, result.recall) == (0.5, 0.5)
