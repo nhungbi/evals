@@ -73,6 +73,9 @@ def test_tag_case_hints_public_unstated_names_and_flags_private_ones():
 def test_private_module_makes_an_interface_private():
     assert not _iface("load", path="src/strands/models/_model_info.py").public
     assert _iface("load").public
+    assert _iface("load", path="src/strands/agent/__init__.py").public
+    assert not _iface("load", path="src/strands/bidi/_async/x.py").public
+    assert _iface("Agent.__init__", path="src/strands/agent/agent.py").public
 
 
 def test_tag_case_flags_links_and_ports():

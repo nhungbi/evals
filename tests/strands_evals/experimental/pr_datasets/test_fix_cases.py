@@ -137,12 +137,37 @@ def test_test_command_applies_in_order_with_excludes_and_strips_the_package_pref
     assert "--junit-xml=/tmp/results.xml 'tests/test a.py'; echo =====PR-DATASETS-JUNIT=====" in command
 
 
-def test_protected_paths_are_test_paths_and_test_config():
-    patch = "\n".join(
-        f"diff --git a/{p} b/{p}" for p in ["src/a.py", "tests/test_a.py", "pytest.ini", "strands-py/tox.ini"]
-    )
+def test_protected_paths_cover_test_config_renames_and_odd_names(tmp_path):
+    """A real git patch: config files pytest 9 reads, a rename into tests/, a space and a non-ASCII name."""
+    repo = tmp_path / "r"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "src" / "helper.py").write_text("h\n")
+    (repo / "tests" / "test x.py").write_text("x\n")
+    (repo / "tests" / "tést.py").write_text("y\n")
+    _git(tmp_path, "init", "-q", str(repo))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "a")
+    _git(repo, "mv", "src/helper.py", "tests/conftest.py")
+    for name in ("src/a.py", "strands-py/.pytest.ini", "strands-py/pytest.toml", "pyproject.toml", "hatch.toml"):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text("z\n")
+    (repo / "tests" / "test x.py").write_text("x2\n")
+    (repo / "tests" / "tést.py").write_text("y2\n")
+    _git(repo, "add", "-A")
+    patch = subprocess.run(
+        ["git", "-C", str(repo), "diff", "--cached", "-M"], check=True, capture_output=True, text=True
+    ).stdout
 
-    assert fc._protected_paths(patch) == ["tests/test_a.py", "pytest.ini", "strands-py/tox.ini"]
+    assert fc._protected_paths(patch) == [
+        "hatch.toml",
+        "pyproject.toml",
+        "strands-py/.pytest.ini",
+        "strands-py/pytest.toml",
+        "tests/conftest.py",
+        "tests/test x.py",
+        "tests/tést.py",
+    ]
 
 
 class FakeRuntime:
@@ -189,9 +214,11 @@ def _case(**overrides):
 def test_grade_fix_scores_pass_fail_and_partial_credit():
     runtime = FakeRuntime([_junit(f1="passed", f2="failed", p1="passed", p2="passed")])
 
-    grade = fc.grade_fix(
-        _case(), "diff --git a/src/a.py b/src/a.py\ndiff --git a/tests/test_a.py b/tests/test_a.py\n", runtime
+    agent_patch = "".join(
+        f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-old\n+new\n"
+        for p in ("src/a.py", "tests/test_a.py")
     )
+    grade = fc.grade_fix(_case(), agent_patch, runtime)
 
     assert (grade.passed, grade.score, grade.fail_to_pass_passed, grade.pass_to_pass_passed) == (False, 0.5, 1, 2)
     run = runtime.runs[0]
@@ -220,6 +247,8 @@ def test_check_case_needs_reference_one_and_empty_zero():
 
     assert fc.check_case(_case(), FakeRuntime([full, empty]))
     assert not fc.check_case(_case(), FakeRuntime([full, full]))
+    assert not fc.check_case(_case(), FakeRuntime([full, None])), "an empty run with no report is not a 0"
+    assert not fc.check_case(_case(), FakeRuntime([None, empty]))
 
 
 def test_agent_view_is_the_allowlist():

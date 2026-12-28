@@ -50,8 +50,9 @@ class Interface(BaseModel):
 
     @property
     def public(self) -> bool:
-        module = self.path.rsplit("/", 1)[-1]
-        return not module.startswith("_") and not any(p.startswith("_") for p in self.qualname.split("."))
+        """No directory, module or name part starts with ``_``; ``__init__`` and other dunder names don't count."""
+        parts = [*self.path.removesuffix(".py").split("/"), *self.qualname.split(".")]
+        return not any(p.startswith("_") and not (p.startswith("__") and p.endswith("__")) for p in parts)
 
 
 def changed_interfaces(

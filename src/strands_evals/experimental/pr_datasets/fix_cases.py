@@ -60,8 +60,24 @@ TEST_PATH = re.compile(r"(?i)(^|/)(tests?|testing|tests_integ|e2e)/|(^|/)(test_[
 Tighter than SWE-rebench V2's ``(?i)(test(?:ing|s)?|e2e)`` substring rule, which would also
 match source files such as ``latest.py`` or ``pytest_plugin.py``."""
 
-TEST_CONFIG_FILES = frozenset({"conftest.py", "pytest.ini", "tox.ini", "setup.cfg"})
-"""Files the agent may not change for grading, besides test paths: they decide how tests run."""
+TEST_CONFIG_FILES = frozenset(
+    {
+        "conftest.py",
+        "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
+        "tox.ini",
+        "setup.cfg",
+        "pyproject.toml",
+        "hatch.toml",
+    }
+)
+"""Files the agent may not change for grading, besides test paths: they decide how tests run.
+
+pytest 9 reads ``.pytest.ini``, ``pytest.toml`` and ``.pytest.toml`` before ``pyproject.toml``, and both
+pilot repos keep their pytest options and hatch test script in ``pyproject.toml``, so all of them are kept.
+A fix that needs a ``pyproject.toml`` change (a new dependency) therefore fails ``check_case``."""
 
 RERUNS = 3
 
@@ -403,7 +419,7 @@ def grade_fix(case: FixCase, agent_patch: str, runtime: ContainerRuntime, timeou
 def check_case(case: FixCase, runtime: ContainerRuntime) -> bool:
     """The reference fix must score 1.0 and an empty patch 0 (Repo2RLEnv's check)."""
     reference, empty = grade_fix(case, case.source_patch, runtime), grade_fix(case, "", runtime)
-    ok = reference.score == 1.0 and empty.score == 0.0
+    ok = reference.applied and empty.applied and reference.score == 1.0 and empty.score == 0.0
     if not ok:
         logger.warning(
             "case=<%s>, reference=<%s>, empty=<%s> | case failed its check", case.case_id, reference.score, empty.score
@@ -422,9 +438,18 @@ def _task_dir(path: Path, files: dict[str, str]) -> Path:
 
 
 def _protected_paths(patch: str) -> list[str]:
-    """Paths in ``patch`` that the agent may not change: test paths and test config files."""
-    paths = re.findall(r"^diff --git a/(\S+) b/", patch, flags=re.MULTILINE)
-    return [p for p in paths if is_test_path(p) or p.rsplit("/", 1)[-1] in TEST_CONFIG_FILES]
+    """Paths in ``patch`` that the agent may not change: test paths and test config files.
+
+    Paths come from ``git apply --numstat -z``, which gives the new name of a renamed file (the one
+    ``--exclude`` matches) and handles spaces and quoted names; ``rename from`` lines add the old names.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        numstat = subprocess.run(
+            ["git", "apply", "--numstat", "-z", "-"], input=patch, capture_output=True, text=True, cwd=tmp
+        ).stdout
+    paths = [entry.split("\t", 2)[2] for entry in numstat.split("\0") if entry.count("\t") >= 2]
+    paths += re.findall(r"^rename from (.+)$", patch, flags=re.MULTILINE)
+    return sorted({p for p in paths if is_test_path(p) or p.rsplit("/", 1)[-1] in TEST_CONFIG_FILES})
 
 
 def _exists_after(clone: Path, sha: str, path: str) -> bool:
