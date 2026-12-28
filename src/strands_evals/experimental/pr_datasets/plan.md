@@ -153,15 +153,32 @@ Status: done. `miner.py`, `tagger.py`, `store.py`, `records.py`, run with:
 
 **Phase 2: Environments**
 1. Date-pinned dependency resolver for `strands-py` and `evals`, including the `strands-agents` version `evals` installs.
-2. Agent-environment builder: one fresh commit, hidden files removed, hooks off, metadata allowlist, denylist.
+2. Agent-environment builder: one fresh commit, hidden files removed, hooks off, denylist.
 3. Grading-environment builder: fresh container at the real start commit.
 4. Done when: 10 pre-merge commits from each repo build and their existing tests run in both containers.
+
+Status: code done in `environment.py`; the 10-per-repo container check still has to run on a machine with Docker or Finch:
+
+    python -m strands_evals.experimental.pr_datasets env-check --store DIR --repo strands-agents/evals --limit 10 --work WORK [--runtime finch]
+    python -m strands_evals.experimental.pr_datasets env-check --store DIR --repo strands-agents/harness-sdk --limit 10 --work WORK [--runtime finch]
+
+How it works:
+- **Start commit** is the merge commit's first parent, the base branch just before the PR landed. The PR's `baseRefOid` from GitHub is not that commit (on harness-sdk PR #7059 it was a different SHA).
+- **Repo tree** comes from `git archive`, so it holds only files tracked at that commit and no `.git`.
+- **Date pinning** sets `UV_EXCLUDE_NEWER` to the start commit's date; uv and hatch (which installs with uv) then skip any package uploaded later, including the `strands-agents` version evals installs. Both packages read their version from git tags, so the version comes from the newest release tag reachable from the start commit (`python/v*` for strands-py, `v*` for evals) and is passed as `SETUPTOOLS_SCM_PRETEND_VERSION`.
+- **Base image** (used for grading): the tree at `/app`, the `hatch-test` env created at build time, and one fresh commit with hooks off.
+- **Agent image**: built from the base image; it removes the hidden paths and rebuilds `.git` as one fresh commit.
+- **Denylist** maps the 28 code hosts from SWE-Bench Pro Verified to `0.0.0.0` with `--add-host` at run time, in both images. Builds keep full network access.
+- The metadata allowlist belongs to the case builder, so it moves to Phase 3.
+
+Checked without containers (2026-12-28), by running the same steps on the host: evals at `cb1ca7e7` (PR #661) installed `strands-agents` 1.66.0, uploaded 2026-11-23 17:42 UTC, before the 19:33 commit, and its 4,825 tests passed. harness-sdk at `c9cd0897` (PR #7059) ran 10,910 strands-py tests, all passing.
 
 **Phase 3: Fix cases, minimum version**
 1. Split diff, validate fail-to-pass and pass-to-pass with 3 reruns.
 2. Use linked-issue PRs only at first.
-3. Fix grader with pass/fail and partial credit.
-4. Done when: the reference fix scores 1.0 and a do-nothing agent scores 0 on every case (Repo2RLEnv's check, row 9), and one Strandly run is graded.
+3. Metadata allowlist and hashed case ID for what the agent sees.
+4. Fix grader with pass/fail and partial credit.
+5. Done when: the reference fix scores 1.0 and a do-nothing agent scores 0 on every case (Repo2RLEnv's check, row 9), and one Strandly run is graded.
 
 **Phase 4: Fix-case quality**
 1. Three fix-case judges, measured against SWE-bench Verified's 1,699 human labels.

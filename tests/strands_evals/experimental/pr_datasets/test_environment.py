@@ -1,0 +1,176 @@
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from strands_evals.experimental.pr_datasets import Author, PullRequestRecord
+from strands_evals.experimental.pr_datasets import environment as env
+
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run([*GIT, "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def clone(tmp_path):
+    """A repo with strands-py/, a release tag, then a PR branch merged with a merge commit."""
+    repo = tmp_path / "clone"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "strands-py").mkdir()
+    (repo / "strands-py" / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+    (repo / "strands-py" / "a.py").write_text("one\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "first")
+    _git(repo, "tag", "python/v1.2.3")
+    _git(repo, "checkout", "-q", "-b", "pr")
+    (repo / "strands-py" / "a.py").write_text("two\n")
+    _git(repo, "commit", "-q", "-am", "fix")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "merge pr", "pr")
+    return repo
+
+
+def _spec(**overrides):
+    values = {
+        "repo": "strands-agents/Harness-SDK",
+        "start_sha": "abcdef1234567890",
+        "start_date": datetime(2026, 12, 11, 16, 48, 37, tzinfo=timezone.utc),
+        "package_dir": "strands-py",
+        "version": "1.69.0",
+    }
+    values.update(overrides)
+    return env.EnvironmentSpec(**values)
+
+
+def test_pre_merge_sha_is_the_merge_commits_first_parent(clone):
+    first = _git(clone, "rev-list", "--max-parents=0", "HEAD")
+
+    assert env.pre_merge_sha(clone, _git(clone, "rev-parse", "HEAD")) == first
+
+
+def test_export_tree_has_files_but_no_git(clone, tmp_path):
+    tree = tmp_path / "tree"
+
+    env.export_tree(clone, "HEAD^1", tree)
+
+    assert (tree / "strands-py" / "a.py").read_text() == "one\n"
+    assert not (tree / ".git").exists()
+
+
+def test_package_version_reads_the_package_tag(clone):
+    assert env.package_version(clone, "HEAD", "strands-py") == "1.2.3"
+    assert env.package_version(clone, "HEAD", ".") == "0.0.0"
+
+
+def test_find_package_dir_prefers_strands_py(tmp_path):
+    (tmp_path / "strands-py").mkdir()
+    (tmp_path / "strands-py" / "pyproject.toml").write_text("")
+    (tmp_path / "pyproject.toml").write_text("")
+
+    assert env.find_package_dir(tmp_path) == "strands-py"
+    (tmp_path / "strands-py" / "pyproject.toml").unlink()
+    assert env.find_package_dir(tmp_path) == "."
+    (tmp_path / "pyproject.toml").unlink()
+    with pytest.raises(FileNotFoundError):
+        env.find_package_dir(tmp_path)
+
+
+def test_spec_names_lowercase_tags_and_workdir():
+    spec = _spec()
+
+    assert spec.base_tag == "pr-datasets/strands-agents__harness-sdk:abcdef123456-base"
+    assert spec.agent_tag == "pr-datasets/strands-agents__harness-sdk:abcdef123456-agent"
+    assert spec.test_command == "cd /app/strands-py && hatch test -py 3.12"
+    assert _spec(package_dir=".").workdir == "/app"
+
+
+def test_base_dockerfile_pins_dependencies_by_date():
+    dockerfile = env.base_dockerfile(_spec())
+
+    assert "ENV UV_EXCLUDE_NEWER=2026-12-11T16:48:37+00:00" in dockerfile
+    assert "SETUPTOOLS_SCM_PRETEND_VERSION=1.69.0" in dockerfile
+    assert "WORKDIR /app/strands-py" in dockerfile
+    assert "hatch env create hatch-test.py3.12" in dockerfile
+    assert "core.hooksPath /dev/null" in dockerfile
+
+
+def test_agent_dockerfile_removes_hidden_paths_and_history():
+    dockerfile = env.agent_dockerfile(_spec(hidden_paths=["tests/test a.py", "tests/fixtures"]))
+
+    assert dockerfile.startswith("FROM pr-datasets/strands-agents__harness-sdk:abcdef123456-base\n")
+    assert "rm -rf -- 'tests/test a.py' tests/fixtures && rm -rf .git" in dockerfile
+    assert "add -A --force" in dockerfile
+    assert "rm -rf --" not in env.agent_dockerfile(_spec())
+
+
+def test_run_blocks_denied_hosts_and_mounts_read_only(monkeypatch):
+    calls = []
+    monkeypatch.setattr(env.subprocess, "run", lambda args, **kwargs: calls.append(args))
+
+    env.ContainerRuntime("finch").run("img", "echo hi", denied_hosts=("github.com",), mounts={Path("/p"): "/patch"})
+
+    assert calls == [
+        ["finch", "run", "--rm", "--add-host=github.com:0.0.0.0", "-v", "/p:/patch:ro", "img", "bash", "-lc", "echo hi"]
+    ]
+
+
+def test_denylist_covers_code_hosts():
+    assert {"github.com", "api.github.com", "raw.githubusercontent.com", "huggingface.co"} <= set(env.DENIED_HOSTS)
+
+
+class FakeRuntime:
+    def __init__(self, exits):
+        self.exits = list(exits)
+        self.built: list[tuple[Path, str]] = []
+        self.ran: list[tuple[str, str]] = []
+
+    def build(self, context, tag):
+        self.built.append((context, tag))
+
+    def run(self, tag, command, timeout=None, **kwargs):
+        self.ran.append((tag, command))
+        return subprocess.CompletedProcess([], self.exits.pop(0), stdout="out", stderr="")
+
+
+def test_check_environment_builds_both_images_at_the_pre_merge_commit(clone, tmp_path, monkeypatch):
+    monkeypatch.setattr(env, "ensure_clone", lambda repo, clones: clone)
+    merge_sha = _git(clone, "rev-parse", "HEAD")
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    record = PullRequestRecord(
+        repo="strands-agents/harness-sdk",
+        number=7,
+        url="u",
+        title="t",
+        body="",
+        author=Author(login="a"),
+        created_at=now,
+        merged_at=now,
+        base_ref="main",
+        base_sha="stale-base",
+        head_sha="head",
+        merge_commit_sha=merge_sha,
+    )
+    runtime = FakeRuntime([0, 1])
+
+    check = env.check_environment(record, tmp_path / "clones", tmp_path / "work", runtime)
+
+    start = _git(clone, "rev-parse", "HEAD^1")
+    out = tmp_path / "work" / "strands-agents__harness-sdk" / start[:12]
+    assert check.start_sha == start
+    assert (check.base_exit, check.agent_exit, check.tests_ran) == (0, 1, True)
+    assert [ctx for ctx, _ in runtime.built] == [out / "base", out / "agent"]
+    assert (out / "base" / "repo" / "strands-py" / "a.py").read_text() == "one\n"
+    assert "python/v" not in (out / "base" / "Dockerfile").read_text()
+    assert "PRETEND_VERSION=1.2.3" in (out / "base" / "Dockerfile").read_text()
+    assert [cmd for _, cmd in runtime.ran] == ["cd /app/strands-py && hatch test -py 3.12"] * 2
+    assert (out / "agent-tests.log").read_text() == "out"
+
+
+def test_tests_ran_is_false_on_errors():
+    check = env.EnvironmentCheck(repo="r", pr=1, start_sha="s", base_exit=0, agent_exit=2)
+
+    assert not check.tests_ran

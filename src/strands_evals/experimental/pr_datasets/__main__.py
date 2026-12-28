@@ -6,6 +6,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from .environment import ContainerRuntime, check_environment
 from .github import GitHubClient
 from .miner import mine_merged_prs
 from .records import AuthorType, PullRequestRecord
@@ -21,9 +22,20 @@ def main(argv: list[str] | None = None) -> int:
     mine.add_argument("--limit", type=int, default=50)
     mine.add_argument("--path-prefix", help="keep only PRs that change a file under this path")
     mine.add_argument("--out", type=Path, required=True, help="directory to save records in")
+
+    check = commands.add_parser(
+        "env-check", help="build agent and grading images at pre-merge commits and run each commit's own tests"
+    )
+    check.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
+    check.add_argument("--repo", required=True)
+    check.add_argument("--limit", type=int, default=10, help="newest N PRs by merge date")
+    check.add_argument("--work", type=Path, required=True, help="directory for clones, build contexts and logs")
+    check.add_argument("--runtime", default="docker", help="docker-compatible CLI, e.g. docker or finch")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    if args.command == "env-check":
+        return _env_check(args)
     new = mine_merged_prs(GitHubClient(), args.repo, args.limit, path_prefix=args.path_prefix)
 
     # Retag the whole store so related PRs are linked across runs.
@@ -35,6 +47,22 @@ def main(argv: list[str] | None = None) -> int:
 
     sys.stdout.write(_summary(new, args.out))
     return 0
+
+
+def _env_check(args: argparse.Namespace) -> int:
+    records = sorted(
+        (r for r in load_records(args.store) if r.repo == args.repo), key=lambda r: r.merged_at, reverse=True
+    )[: args.limit]
+    runtime = ContainerRuntime(args.runtime)
+    ran = 0
+    for record in records:
+        check = check_environment(record, args.work / "clones", args.work / "contexts", runtime)
+        ran += check.tests_ran
+        sys.stdout.write(
+            f"PR {check.pr} at {check.start_sha[:12]}: grading exit {check.base_exit}, agent exit {check.agent_exit}\n"
+        )
+    sys.stdout.write(f"tests ran in both images for {ran} of {len(records)} PRs\n")
+    return 0 if ran == len(records) else 1
 
 
 def _summary(records: list[PullRequestRecord], out: Path) -> str:
