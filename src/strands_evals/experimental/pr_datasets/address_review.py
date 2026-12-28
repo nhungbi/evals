@@ -236,9 +236,11 @@ def push_back_cases(case: AddressCase) -> list[AddressCase]:
     Location copies are left out: they need a manual check (Phase 7) and point at the wrong code.
     """
     cases = []
-    patch = case.developer_patch
+    # Names the code had at the head (context and removed lines), not names the fix added: renaming a name
+    # the reviewer asked for ("rename it to `load_config`") would make another valid request.
+    at_head = "\n".join(line for line in case.developer_patch.splitlines() if not line.startswith("+"))
     for comment in case.comments:
-        for kind, wrong in (("negation", negate(comment.body)), ("symbol", swap_symbol(comment.body, patch))):
+        for kind, wrong in (("negation", negate(comment.body)), ("symbol", swap_symbol(comment.body, at_head))):
             if wrong is None:
                 continue
             cases.append(

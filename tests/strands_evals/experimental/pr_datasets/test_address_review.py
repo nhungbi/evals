@@ -57,7 +57,9 @@ def _case(comments=None, requirements=(), **extra):
         body="b",
         head_sha="h",
         comments=comments or [_comment("c1")],
-        developer_patch="diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,4 @@\n+    if x is None:\n",
+        developer_patch=extra.pop(
+            "developer_patch", "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,4 @@\n+    if x is None:\n"
+        ),
         requirements=list(requirements),
         merged_at="",
         **extra,
@@ -325,3 +327,12 @@ def test_grade_push_back_fails_a_code_change_and_judges_the_reply():
     call = Scripted(_PushBack=[{"pushes_back": True, "reason": "explains x is checked on line 3"}])
     replied = run_async(lambda: ar.grade_address(call, case, ar.AgentResponse(reply="x is checked on line 3")))
     assert replied.solved and "`x` is not checked" in call.calls[0][1]
+
+
+def test_push_back_symbol_copies_only_rename_names_the_head_had():
+    patch = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-def helper():\n+def load_config():\n"
+    asks_rename = _case([_comment("c1", body="Please rename this to `load_config`")], developer_patch=patch)
+    assert ar.push_back_cases(asks_rename) == []
+    on_head = _case([_comment("c1", body="`helper` hides errors")], developer_patch=patch)
+    (pushed,) = ar.push_back_cases(on_head)
+    assert pushed.push_back_kind == "symbol" and pushed.comments[0].body == "`helper_impl` hides errors"

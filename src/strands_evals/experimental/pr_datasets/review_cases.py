@@ -672,31 +672,44 @@ class JudgeExample(BaseModel):
 
 _NEGATIONS = (
     (r"\bis not\b", "is"),
-    (r"\bisn't\b", "is"),
+    (r"\bisn['’]t\b", "is"),
     (r"\bare not\b", "are"),
-    (r"\baren't\b", "are"),
+    (r"\baren['’]t\b", "are"),
     (r"\bdoes not\b", "does"),
-    (r"\bdoesn't\b", "does"),
-    (r"\bdo not\b", "do"),
-    (r"\bdon't\b", "do"),
+    (r"\bdoesn['’]t\b", "does"),
     (r"\bcannot\b", "can"),
-    (r"\bcan't\b", "can"),
+    (r"\bcan['’]t\b", "can"),
     (r"\bnever\b", "always"),
     (r"\bno longer\b", "still"),
     (r"\bunused\b", "used"),
     (r"\bmissing\b", "present"),
 )
 """Reverse one negative expression in a claim (CRJudgeBench's negation). Kiro's rule list; requests such as
-"should" are left alone, since reversing one doesn't make a technical claim false."""
+"should" or "don't" are left alone, since reversing one doesn't make a technical claim false."""
 
 _BACKTICKED = re.compile(r"`([A-Za-z_][A-Za-z0-9_.]*)(?:\(\))?`")
 
 
+_LEAD_END = re.compile(r"\n\s*\n|<details|```|(?<=[.!?])\s")
+
+
 def negate(text: str) -> str | None:
+    """Flip the first negative expression in the comment's first sentence, outside inline code.
+
+    Later sentences, ``<details>`` blocks and code are left alone: flipping a side remark there leaves the
+    request intact, so the copy isn't wrong (on the mined comments, most flips were after the first line).
+    """
+    label = re.match(r"\s*\*\*[^*]+\*\*\s*(\([^)]*\))?:?\s*", text)
+    start = label.end() if label else 0
+    lead_end = _LEAD_END.search(text, start)
+    end = lead_end.start() if lead_end else len(text)
+    code = [m.span() for m in re.finditer(r"`[^`]*`", text[start:end])]
     for pattern, replacement in _NEGATIONS:
-        new, count = re.subn(pattern, replacement, text, count=1)
-        if count:
-            return new
+        for match in re.finditer(pattern, text[start:end], flags=re.IGNORECASE):
+            if any(a <= match.start() < b for a, b in code):
+                continue
+            word = replacement[0].upper() + replacement[1:] if match.group()[0].isupper() else replacement
+            return text[: start + match.start()] + word + text[start + match.end() :]
     return None
 
 

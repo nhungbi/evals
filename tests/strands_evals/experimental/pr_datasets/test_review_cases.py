@@ -241,6 +241,12 @@ def test_repo_tools_read_inside_the_tree_only(tmp_path):
         ("These imports are not used", "These imports are used"),
         ("`x` is no longer supported", "`x` is still supported"),
         ("Rename this", None),
+        ("Rename it. This is not used.", None),
+        ("Don't do this", None),
+        ("**Suggestion**: `x` isn’t tested", "**Suggestion**: `x` is tested"),
+        ("The `is not` check is not needed", "The `is not` check is needed"),
+        ("Never mind", "Always mind"),
+        ("Fine.\n\n<details>not used</details>", None),
     ],
 )
 def test_negate(text, expected):
