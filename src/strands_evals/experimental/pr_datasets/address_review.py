@@ -28,11 +28,11 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from .environment import ContainerRuntime, ensure_clone, ensure_commit, export_tree, spec_for
+from .environment import ContainerRuntime, ensure_clone, ensure_commit, export_tree, pre_merge_sha, spec_for
 from .fix_cases import RERUNS, FixCase, FixGrade, classify_tests, grade_fix, is_test_module, is_test_path, run_states
 from .records import PullRequestRecord
 from .review_cases import StructuredCall, nearby_code, negate, producer_of, review_case_id, swap_symbol
-from .review_comments import LabeledComment, ReviewLabels, ReviewRound
+from .review_comments import LabeledComment, ReviewLabels, ReviewRound, rebased_base
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +72,11 @@ class Requirement(BaseModel):
 
 class AddressCase(BaseModel):
     """Attributes:
-    developer_patch: The developer's fix from ``head_sha``, limited to the files the linked commits changed.
+    developer_patch: The developer's fix from ``head_sha``, limited to the files the linked commits changed,
+        tests left out. When the PR was rebased or merged main in, main's changes are cancelled out
+        (``rebased_base``), so the patch may not apply at the head.
+    developer_test_patch: The test changes of the same commits. RRSJ sees both, so a comment asking
+        for a test can be satisfied by the developer's fix.
     context: Discussion comments posted in the round before its review comments, to resolve references only.
     push_back: The one comment is a wrong copy; the agent should reply instead of changing code.
     original_comment: For a push-back case, the comment before it was made wrong (grader only).
@@ -89,12 +93,18 @@ class AddressCase(BaseModel):
     comments: list[CommentToAddress]
     context: list[str] = Field(default_factory=list)
     developer_patch: str
+    developer_test_patch: str = ""
     requirements: list[Requirement] = Field(default_factory=list)
     resolution_tests: FixCase | None = None
     push_back: bool = False
     push_back_kind: str | None = None
     original_comment: str | None = None
     merged_at: str
+
+    @property
+    def developer_fix(self) -> str:
+        """The developer's source and test changes together: what RRSJ uses as one possible solution."""
+        return self.developer_patch + self.developer_test_patch
 
     def agent_view(self) -> dict[str, object]:
         return {
@@ -127,6 +137,7 @@ def build_address_cases(
     clone = ensure_clone(record.repo, clones)
     merge = record.merge_commit_sha or record.head_sha
     ensure_commit(clone, merge)
+    pre = pre_merge_sha(clone, merge)
     cases = []
     for round_ in labels.rounds:
         kept = [c for c in round_.comments if c.kept and c.link is not None and c.link.acted_on]
@@ -137,9 +148,9 @@ def build_address_cases(
         files = _linked_files(clone, round_, kept)
         source_files = [f for f in files if not is_test_path(f)]
         test_files = [f for f in files if is_test_path(f)]
-        developer_patch = (
-            _git(clone, "diff", "--binary", round_.head_sha, last, "--", *source_files) if source_files else ""
-        )
+        base = rebased_base(clone, pre, round_.head_sha, last)
+        developer_patch = _git(clone, "diff", "--binary", base, last, "--", *source_files) if source_files else ""
+        developer_test_patch = _git(clone, "diff", "--binary", base, last, "--", *test_files) if test_files else ""
         if not developer_patch.strip():
             logger.info(
                 "repo=<%s>, pr=<%d>, round=<%d> | no source change to address the comments",
@@ -165,11 +176,11 @@ def build_address_cases(
             comments=[_to_address(c) for c in kept],
             context=context,
             developer_patch=developer_patch,
+            developer_test_patch=developer_test_patch,
             merged_at=record.merged_at.isoformat(),
         )
         if runtime is not None and work is not None and test_files:
-            test_patch = _git(clone, "diff", "--binary", round_.head_sha, last, "--", *test_files)
-            case.resolution_tests = resolution_tests(case, record, clone, test_patch, work, runtime)
+            case.resolution_tests = resolution_tests(case, record, clone, developer_test_patch, work, runtime)
         cases.append(case)
     return cases
 
@@ -264,13 +275,14 @@ def _to_address(c: LabeledComment) -> CommentToAddress:
 
 
 def _linked_files(clone: Path, round_: ReviewRound, kept: Sequence[LabeledComment]) -> list[str]:
-    """Files the linked commits changed for these comments: the commented file for inline comments."""
+    """Files the linked commits changed for these comments: the commented file (even one the merged PR no
+    longer changes) and tests for inline comments, the PR's files for general ones."""
     files: set[str] = set()
     for c in kept:
+        paths = sorted({*round_.pr_files, *([c.feedback.path] if c.feedback.path else [])})
         for sha in c.link.commits:  # type: ignore[union-attr]
-            changed = set(
-                _git(clone, "diff", "--name-only", round_.step_base(sha), sha, "--", *round_.pr_files).split()
-            )
+            diff = _git(clone, "diff", "--name-only", "-z", round_.step_base(sha), sha, "--", *paths)
+            changed = set(diff.split("\0")) - {""}
             if c.feedback.kind == "inline" and c.feedback.path:
                 changed &= {c.feedback.path} | {p for p in changed if is_test_path(p)}
             files |= changed
@@ -363,7 +375,7 @@ async def derive_checklist(call: StructuredCall, case: AddressCase, tree: Path |
         if not problems:
             requirements = [_requirement(r, case.comments) for r in result.requirements]
             verdict = await judge_patch(
-                call, case.model_copy(update={"requirements": requirements}), case.developer_patch, tree
+                call, case.model_copy(update={"requirements": requirements}), case.developer_fix, tree
             )
             failed = [r.id for r in requirements if r.id not in verdict.satisfied]
             if not failed and not verdict.destructive:
@@ -537,7 +549,7 @@ def _checklist_prompt(case: AddressCase) -> str:
     context = "\n".join(f"<earlier_discussion>\n{c}\n</earlier_discussion>" for c in case.context)
     return (
         f"<pull_request>\ntitle: {case.title}\n</pull_request>\n\n{context}\n{_comments_block(case)}\n\n"
-        f"<developer_fix>\n{case.developer_patch}\n</developer_fix>"
+        f"<developer_fix>\n{case.developer_fix}\n</developer_fix>"
     )
 
 
@@ -546,7 +558,7 @@ def _judge_prompt(case: AddressCase, patch: str, tree: Path | None) -> str:
     code = f"<code_at_head>\n{_code_near(tree, case, patch)}\n</code_at_head>\n\n" if tree else ""
     return (
         f"{_comments_block(case)}\n\n<checklist>\n{requirements}\n</checklist>\n\n{code}"
-        f"<candidate_patch>\n{patch}\n</candidate_patch>\n\n<developer_patch>\n{case.developer_patch}\n</developer_patch>"
+        f"<candidate_patch>\n{patch}\n</candidate_patch>\n\n<developer_patch>\n{case.developer_fix}\n</developer_patch>"
     )
 
 

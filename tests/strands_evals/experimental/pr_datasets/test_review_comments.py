@@ -275,3 +275,77 @@ def _ensure_known(clone):
         )
 
     return ensure
+
+
+def test_inline_comments_use_the_line_at_the_commit_the_reviewer_saw():
+    comment = _inline("i1", REVIEWER, "x", "c1", 5)
+    comment.line, comment.original_line = 142, 145
+    (item,) = rc.feedback_items(_record([_commit("c1", 0)], inline=[comment]))
+    assert item.line == 145
+
+
+def test_candidates_are_made_after_the_comment_and_include_files_the_pr_reverted(tmp_path):
+    """c1 adds a.py and tmp.py; c2 fixes a.py (t=60); c3 deletes tmp.py, so the merged PR no longer changes it."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / "README.md").write_text("x\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    (repo / "a.py").write_text("a\n")
+    (repo / "tmp.py").write_text("t\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "c1")
+    c1 = _git(repo, "rev-parse", "HEAD")
+    (repo / "a.py").write_text("a2\n")
+    _git(repo, "commit", "-q", "-am", "c2")
+    c2 = _git(repo, "rev-parse", "HEAD")
+    (repo / "tmp.py").unlink()
+    _git(repo, "commit", "-q", "-am", "c3")
+    c3 = _git(repo, "rev-parse", "HEAD")
+    round_ = rc.ReviewRound(index=0, head_sha=c1, commits=[c1], later_commits=[c2, c3], pr_files=["a.py"])
+    times = {c1: _at(0), c2: _at(60), c3: _at(90)}
+
+    reply = rc.Feedback(
+        id="r", kind="inline", author=REVIEWER, body="thanks", created_at=_at(70), anchor_sha=c1, path="a.py"
+    )
+    assert rc.link_candidates(reply, round_, repo, times) == ([], False), "c2 was committed before the reply"
+    revert = reply.model_copy(update={"body": "drop tmp.py", "created_at": _at(5), "path": "tmp.py"})
+    assert rc.link_candidates(revert, round_, repo, times) == ([c3], False)
+
+
+def test_step_diffs_cancel_out_main_merged_into_the_pr(tmp_path):
+    """The PR (head h) merges main, which changed the PR's own file; the merge step must show no change."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / "a.py").write_text("one\ntwo\nthree\nfour\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "checkout", "-q", "-b", "pr")
+    (repo / "a.py").write_text("ONE\ntwo\nthree\nfour\n")
+    _git(repo, "commit", "-q", "-am", "pr change")
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    (repo / "a.py").write_text("one\ntwo\nthree\nFOUR from main\n")
+    _git(repo, "commit", "-q", "-am", "main change")
+    pre = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "pr")
+    _git(repo, "merge", "-q", "--no-edit", "main")
+    merged = _git(repo, "rev-parse", "HEAD")
+    (repo / "a.py").write_text("ONE\nTWO fix\nthree\nFOUR from main\n")
+    _git(repo, "commit", "-q", "-am", "fix")
+    fix = _git(repo, "rev-parse", "HEAD")
+    round_ = rc.ReviewRound(index=0, head_sha=head, commits=[head], later_commits=[merged, fix], pr_files=["a.py"])
+
+    rc.measure_rounds([round_], repo, pre)
+
+    merge_step = _git(repo, "diff", round_.step_base(merged), merged)
+    assert merge_step == "", "main's change is not the PR's"
+    assert _changed(_git(repo, "diff", round_.step_base(fix), fix)) == ["-two", "+TWO fix"]
+    assert rc.rebased_base(repo, pre, head, fix) != head
+    assert _changed(_git(repo, "diff", rc.rebased_base(repo, pre, head, fix), fix)) == ["-two", "+TWO fix"]
+
+
+def _changed(diff):
+    return [line for line in diff.splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---")]

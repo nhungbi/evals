@@ -177,6 +177,7 @@ def test_build_address_cases_limits_the_fix_to_the_commented_file(pr, tmp_path):
     assert case.head_sha == c1 and [c.id for c in case.comments] == ["i1"]
     assert "a.py" in case.developer_patch and "b.py" not in case.developer_patch
     assert "test_none" not in case.developer_patch and case.resolution_tests is None
+    assert "test_none" in case.developer_test_patch and "test_none" in case.developer_fix
     assert case.context == ["rev: about d0"]
     assert set(case.agent_view()) == {"case_id", "title", "description", "comments"}
     assert "criterion" not in case.agent_view()["comments"][0]

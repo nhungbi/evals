@@ -31,7 +31,7 @@ import logging
 import re
 import subprocess
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -233,13 +233,18 @@ class ReviewRound(BaseModel):
     commits: list[str]
     later_commits: list[str]
     pr_files: list[str] = Field(default_factory=list)
-    """Files the merged PR changes; step diffs are limited to them, since a rebase brings in main's changes."""
+    """Files the merged PR changes; general comments' step diffs are limited to them."""
+    step_bases: dict[str, str] = Field(default_factory=dict)
+    """Per candidate whose fork point from main moved, the tree ``step_base`` returns instead of the previous state."""
     comments: list[LabeledComment] = Field(default_factory=list)
     diff_lines: int | None = None
     skipped: str | None = None
 
     def step_base(self, sha: str) -> str:
-        """The state just before candidate ``sha``: the head, or the previous candidate."""
+        """What candidate ``sha`` is compared with: the state before it, with main's changes merged in
+        when ``sha`` sits on a newer main (see ``rebased_base``)."""
+        if sha in self.step_bases:
+            return self.step_bases[sha]
         states = [self.head_sha, *self.later_commits]
         return states[states.index(sha) - 1]
 
@@ -306,7 +311,7 @@ def feedback_items(record: PullRequestRecord) -> list[Feedback]:
                 created_at=comment.created_at,
                 anchor_sha=anchor,
                 path=comment.path,
-                line=comment.line or comment.original_line,
+                line=comment.original_line or comment.line,
                 diff_hunk=comment.diff_hunk,
                 thread_id=comment.thread_id,
                 reply_to_id=comment.reply_to_id,
@@ -380,10 +385,15 @@ def extract_rounds(record: PullRequestRecord) -> list[ReviewRound]:
 def measure_rounds(rounds: list[ReviewRound], clone: Path, pre_merge: str) -> None:
     """Set each round's diff size and skip it when over ``MAX_ROUND_DIFF_LINES`` or its head can't be fetched.
 
-    Later states that can't be fetched are dropped from the round's candidates.
+    Later states that can't be fetched are dropped from the round's candidates, and each remaining one
+    gets the base it is compared with (``rebased_base``).
     """
     for round_ in rounds:
         round_.later_commits = [sha for sha in round_.later_commits if _fetchable(clone, sha)]
+        states = [round_.head_sha, *round_.later_commits]
+        for before, sha in zip(states, states[1:], strict=False):
+            if (rebased := rebased_base(clone, pre_merge, before, sha)) != before:
+                round_.step_bases[sha] = rebased
         try:
             ensure_commit(clone, round_.head_sha)
             base = _git(clone, "merge-base", pre_merge, round_.head_sha).strip()
@@ -398,6 +408,29 @@ def measure_rounds(rounds: list[ReviewRound], clone: Path, pre_merge: str) -> No
         )
         if round_.diff_lines > MAX_ROUND_DIFF_LINES:
             round_.skipped = f"diff over {MAX_ROUND_DIFF_LINES} lines"
+
+
+def rebased_base(clone: Path, pre_merge: str, base: str, sha: str) -> str:
+    """What to diff ``sha`` against so the diff shows only the PR's own change, not main's.
+
+    When ``sha`` forked from a newer main than ``base`` (a merge from main or a rebase in between), this is
+    ``base`` with main's changes up to that fork point merged in. If that merge conflicts, it is the PR's own
+    newest merge-from-main commit in ``base..sha`` (its conflict resolutions are left out); with none (a
+    rebase that conflicts), ``base``, with a warning.
+    """
+    fork = _git(clone, "merge-base", pre_merge, sha).strip()
+    if _git(clone, "merge-base", pre_merge, base).strip() == fork:
+        return base
+    merged = subprocess.run(
+        ["git", "-C", str(clone), "merge-tree", "--write-tree", base, fork], capture_output=True, text=True
+    )
+    if merged.returncode == 0:
+        return merged.stdout.split("\n", 1)[0].strip()
+    for merge in _git(clone, "rev-list", "--merges", f"{base}..{sha}").split():
+        if _git(clone, "merge-base", pre_merge, merge).strip() == fork:
+            return merge
+    logger.warning("base=<%s>, sha=<%s> | main's changes conflict with the PR; the step diff includes them", base, sha)
+    return base
 
 
 def _ineligible(item: Feedback, record: PullRequestRecord) -> str | None:
@@ -524,11 +557,18 @@ def comment_state(record: PullRequestRecord, round_: ReviewRound, comment: Feedb
     )
 
 
-def link_candidates(comment: Feedback, round_: ReviewRound, clone: Path) -> tuple[list[str], bool]:
-    """Later commits that could resolve ``comment``: for an inline comment, those touching its file."""
-    later = round_.later_commits
+def link_candidates(
+    comment: Feedback, round_: ReviewRound, clone: Path, committed: dict[str, datetime] | None = None
+) -> tuple[list[str], bool]:
+    """Later states that could resolve ``comment``: made after it (FineCR 3.5), and for an inline comment,
+    changing its file, whether or not the merged PR still changes that file.
+
+    ``committed`` gives PR commits' times; a force-pushed head has none and is kept, as it was reviewed later.
+    """
+    times = committed or {}
+    later = [sha for sha in round_.later_commits if sha not in times or times[sha] > comment.created_at]
     if comment.kind == "inline" and comment.path:
-        later = [sha for sha in later if comment.path in _step_files(clone, round_, sha)]
+        later = [sha for sha in later if comment.path in _step_files(clone, round_, sha, [comment.path])]
     return later[:MAX_CANDIDATES], len(later) > MAX_CANDIDATES
 
 
@@ -721,7 +761,8 @@ async def label_comment(
         comment.dropped = "fits no criterion"
         return
     comment.category = CRITERIA[comment.criterion][0]
-    candidates, cut = link_candidates(comment.feedback, round_, clone)
+    committed = {c.sha: c.committed_at for c in record.commits}
+    candidates, cut = link_candidates(comment.feedback, round_, clone, committed)
     comment.link = await link(labelers.linker, link_state(record, round_, comment, candidates, clone), candidates)
     comment.link.candidates_cut = cut
     if not comment.link.acted_on:
@@ -746,8 +787,8 @@ def _fetchable(clone: Path, sha: str) -> bool:
     return True
 
 
-def _step_files(clone: Path, round_: ReviewRound, sha: str) -> set[str]:
-    return set(_git(clone, "diff", "--name-only", round_.step_base(sha), sha, "--", *round_.pr_files).split())
+def _step_files(clone: Path, round_: ReviewRound, sha: str, paths: Sequence[str]) -> set[str]:
+    return set(_git(clone, "diff", "--name-only", "-z", round_.step_base(sha), sha, "--", *paths).split("\0")) - {""}
 
 
 def _git(repo: Path, *args: str) -> str:
