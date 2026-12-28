@@ -1,12 +1,14 @@
 """Command line: ``python -m strands_evals.experimental.pr_datasets mine ...``."""
 
 import argparse
+import json
 import logging
 import sys
 from collections import Counter
 from pathlib import Path
 from typing import Literal
 
+from ..._async import run_async
 from .change2task import build_change2task_case, modern_base
 from .environment import ContainerRuntime, check_environment, ensure_clone
 from .fix_cases import (
@@ -22,6 +24,19 @@ from .github import GitHubClient
 from .judges import llm_judge
 from .miner import mine_merged_prs
 from .records import AuthorType, PullRequestRecord
+from .review_cases import (
+    Issue,
+    ReviewCase,
+    StructuredCall,
+    adversarial_examples,
+    agent_call,
+    build_review_cases,
+    check_judge,
+    checkout,
+    derive_issues,
+    example_tree,
+    load_crjudgebench,
+)
 from .review_comments import Labelers, ReviewLabels, acted_on_by_severity, label_record
 from .statements import generate_statement
 from .store import load_records, save_records
@@ -90,6 +105,27 @@ def main(argv: list[str] | None = None) -> int:
         help="Bedrock model ID for the screener, labeler and linker, run as an LLMDecisionModel. Without it, "
         "only rounds and the eligibility rule are computed. For System One backends, call label_record from Python.",
     )
+    cases = commands.add_parser(
+        "review-cases", help="build review cases (task type 2) from `review-labels` output, one per review round"
+    )
+    cases.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
+    cases.add_argument("--labels", type=Path, required=True, help="directory `review-labels --model` wrote")
+    cases.add_argument("--work", type=Path, required=True, help="directory for clones and checkouts")
+    cases.add_argument("--out", type=Path, required=True, help="directory to save one JSON file per case in")
+    cases.add_argument(
+        "--model", help="Bedrock model ID that turns each case's comments into issues (FineCR stage 1), once per case"
+    )
+    judge = commands.add_parser(
+        "judge-check",
+        help="measure the right-or-wrong judge on CRJudgeBench rows or on wrong copies of review cases' comments",
+    )
+    source = judge.add_mutually_exclusive_group(required=True)
+    source.add_argument("--crjudgebench", type=Path, help="a CRJudgeBench JSONL split, e.g. test.jsonl")
+    source.add_argument("--cases", type=Path, help="directory `review-cases` wrote")
+    judge.add_argument("--model", required=True, help="Bedrock model ID for the judge")
+    judge.add_argument("--work", type=Path, required=True, help="directory for clones and checkouts")
+    judge.add_argument("--limit", type=int, help="first N examples only")
+    judge.add_argument("--out", type=Path, required=True, help="JSON file for the summary and each verdict")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -99,6 +135,10 @@ def main(argv: list[str] | None = None) -> int:
         return _fix_cases(args)
     if args.command == "review-labels":
         return _review_labels(args)
+    if args.command == "review-cases":
+        return _review_cases(args)
+    if args.command == "judge-check":
+        return _judge_check(args)
     new = mine_merged_prs(GitHubClient(), args.repo, args.limit, path_prefix=args.path_prefix)
 
     # Retag the whole store so related PRs are linked across runs.
@@ -194,6 +234,58 @@ def _review_labels(args: argparse.Namespace) -> int:
         results.append(labels)
         (args.out / f"pr-{record.number}.json").write_text(labels.model_dump_json(indent=2))
     sys.stdout.write(_review_summary(results, args.out, labeled=labelers is not None))
+    return 0
+
+
+def _review_cases(args: argparse.Namespace) -> int:
+    records = {(r.repo, r.number): r for r in load_records(args.store)}
+    call = agent_call(args.model) if args.model else None
+    args.out.mkdir(parents=True, exist_ok=True)
+    built = 0
+    for path in sorted(args.labels.glob("*.json")):
+        labels = ReviewLabels.model_validate_json(path.read_text())
+        record = records.get((labels.repo, labels.pr))
+        if record is None:
+            sys.stderr.write(f"no record for {labels.repo}#{labels.pr} in {args.store}; skipped\n")
+            continue
+        for case in build_review_cases(labels, record, args.work / "clones"):
+            if call is not None:
+                tree = checkout(case, args.work / "clones", args.work / "checkouts" / case.case_id)
+                case.issues = _derive(call, case, tree)
+            (args.out / f"{case.case_id}.json").write_text(case.model_dump_json(indent=2))
+            built += 1
+    sys.stdout.write(f"saved {built} review cases in {args.out}{'' if call else ' (no issues without --model)'}\n")
+    return 0
+
+
+def _derive(call: StructuredCall, case: ReviewCase, tree: Path) -> list[Issue]:
+    return run_async(lambda: derive_issues(call, case, tree))
+
+
+def _judge_check(args: argparse.Namespace) -> int:
+    if args.crjudgebench:
+        examples = load_crjudgebench(args.crjudgebench)
+    else:
+        cases = [ReviewCase.model_validate_json(p.read_text()) for p in sorted(args.cases.glob("*.json"))]
+        examples = [e for case in cases for e in adversarial_examples(case)]
+    examples = examples[: args.limit]
+    clones, trees = args.work / "clones", args.work / "trees"
+    check, verdicts = run_async(
+        lambda: check_judge(agent_call(args.model), examples, lambda e: example_tree(e, clones, trees))
+    )
+    args.out.write_text(
+        json.dumps(
+            {
+                "summary": check.model_dump(),
+                "verdicts": [
+                    {"example_id": e.example_id, "kind": e.kind, "label": e.label, **v.model_dump()}
+                    for e, v in zip(examples, verdicts, strict=True)
+                ],
+            },
+            indent=2,
+        )
+    )
+    sys.stdout.write(f"{check.model_dump_json(indent=2)}\n")
     return 0
 
 

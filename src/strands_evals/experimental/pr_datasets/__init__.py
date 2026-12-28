@@ -21,6 +21,14 @@ from .records import (
     Review,
     ReviewComment,
 )
+from .review_cases import (
+    GeneratedComment,
+    ReviewCase,
+    build_review_cases,
+    check_judge,
+    derive_issues,
+    grade_review,
+)
 from .review_comments import CRITERIA, Labelers, ReviewLabels, ReviewRound, label_record
 from .store import load_records, save_records
 from .tagger import classify_author, tag_records
@@ -37,11 +45,15 @@ __all__ = [
     "EnvironmentSpec",
     "FixCase",
     "FixGrade",
+    "GeneratedComment",
     "build_change2task_case",
     "build_fix_case",
+    "build_review_cases",
     "check_case",
+    "check_judge",
     "check_environment",
     "grade_fix",
+    "grade_review",
     "GitHubClient",
     "GitHubError",
     "IssueComment",
@@ -51,9 +63,11 @@ __all__ = [
     "ReconstructionRequest",
     "Review",
     "ReviewComment",
+    "ReviewCase",
     "ReviewLabels",
     "ReviewRound",
     "classify_author",
+    "derive_issues",
     "label_record",
     "load_records",
     "mine_merged_prs",
