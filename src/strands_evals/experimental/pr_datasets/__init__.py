@@ -24,6 +24,7 @@ from .records import (
 )
 from .reports import address_report, by_split, fix_report, online_report, review_report
 from .review_cases import (
+    CommentJudge,
     GeneratedComment,
     ReviewCase,
     build_review_cases,
@@ -43,6 +44,7 @@ __all__ = [
     "AuthorType",
     "CRITERIA",
     "ChangeProfile",
+    "CommentJudge",
     "Commit",
     "ContainerRuntime",
     "DENIED_HOSTS",

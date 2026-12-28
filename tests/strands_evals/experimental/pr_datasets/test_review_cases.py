@@ -15,6 +15,7 @@ from strands_evals.experimental.pr_datasets.review_comments import (
     ReviewLabels,
     ReviewRound,
 )
+from tests.strands_evals.experimental.pr_datasets.decision_fakes import Decider
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
@@ -130,32 +131,27 @@ def test_exclude_producers_drops_issues_only_their_excluded_producers_raised():
 # --- Stage 2 and scores ----------------------------------------------------------------------
 
 
-def _decisions(**raised):
-    """``R1=["G1"]`` raises R1 with G1; ``R2=None`` says R2 is not raised."""
-    return {
-        "decisions": [
-            {"issue_id": k, "raised": v is not None, "matching_comments": v or [], "reason": "r"}
-            for k, v in raised.items()
-        ]
-    }
+def _raises(**raised):
+    """``R1=["G1"]`` says G1 raises R1; ``R2=None`` says nothing raises R2."""
+    return {f"{issue}|{g}": True for issue, comments in raised.items() for g in comments or []}
 
 
 def test_match_issues_takes_two_of_three_orders():
     issues = [_issue("R1", ["a"]), _issue("R2", ["b"])]
     generated = [rv.GeneratedComment(body="g1"), rv.GeneratedComment(body="g2")]
-    call = Scripted(
-        _Decisions=[
-            _decisions(R1=["G1"], R2=["G2"]),
-            _decisions(R1=["G1", "G2"], R2=None),
-            _decisions(R1=["G1"], R2=None),
-        ]
+    model = Decider(
+        _raises(R1=["G1"], R2=["G2"]),
+        _raises(R1=["G1", "G2"], R2=None),
+        _raises(R1=["G1"], R2=None),
     )
 
-    result = run_async(lambda: rv.match_issues(call, issues, generated))
+    result = run_async(lambda: rv.match_issues(model, issues, generated))
 
     assert result.raised == ["R1"] and result.matches == {"R1": [0]}
-    orders = [prompt.index("'R1'") < prompt.index("'R2'") for _, prompt, _ in call.calls]
+    orders = [state.index("'R1'") < state.index("'R2'") for state, _ in model.calls]
     assert orders[:2] == [True, False], "the second run reverses the issue order"
+    assert model.calls[0][1] == ["R1|G1", "R1|G2", "R2|G1", "R2|G2"], "one question per issue and comment"
+    assert model.calls[1][1] == ["R2|G2", "R2|G1", "R1|G2", "R1|G1"], "questions follow the run's order"
 
 
 def test_score_case_follows_finecr_worked_example():
@@ -198,22 +194,29 @@ def test_grade_review_excludes_producers_and_judges_unmatched_comments(tmp_path)
         issues=[_issue("R1", ["c1"]), _issue("R2", ["c2"], producers=["strandly"])],
     )
     generated = [rv.GeneratedComment(body="g1", path="a.py", line=1), rv.GeneratedComment(body="g2")]
-    matcher = Scripted(_Decisions=[_decisions(R1=["G1"])] * 3)
-    judge = Scripted(Trust=[{"trustworthy": True, "reason": "holds"}])
+    matcher = Decider(*[_raises(R1=["G1"])] * 3)
+    investigator = Scripted(_Findings=[{"findings": "parse returns int(x) on line 2"}])
+    decider = Decider({"trustworthy": True})
+    judge = rv.CommentJudge(investigator=investigator, decider=decider)
 
     grade = run_async(
         lambda: rv.grade_review(matcher, case, generated, tree=tmp_path, judge=judge, excluded_producers=["strandly"])
     )
 
-    assert "'R2'" not in matcher.calls[0][1], "excluded issues are removed before matching"
+    assert "'R2'" not in matcher.calls[0][0], "excluded issues are removed before matching"
     assert grade.score.overall.recall == 1.0 and grade.score.overall.precision == 0.5
     assert grade.score.overall.judged_precision == 1.0 and set(grade.verdicts) == {1}
-    assert judge.calls[0][2] == ["read_patch", "read_file", "search_code", "list_files"]
+    assert investigator.calls[0][2] == ["read_patch", "read_file", "search_code", "list_files"]
+    assert decider.calls[0][1] == ["trustworthy"], "the decision model rules; the agent only reads the code"
+    assert "<evidence>\nparse returns int(x) on line 2\n</evidence>" in decider.calls[0][0]
+    assert "<text>\ng2\n</text>" in decider.calls[0][0]
+    assert "at the reviewed head, with the patch applied" in decider.calls[0][0]
+    assert grade.verdicts[1].reason == "parse returns int(x) on line 2", "the agent's evidence is kept"
 
 
 def test_grade_review_needs_issues_first():
     with pytest.raises(ValueError, match="derive its issues first"):
-        run_async(lambda: rv.grade_review(Scripted(), _case([_ref("c1")]), []))
+        run_async(lambda: rv.grade_review(Decider(), _case([_ref("c1")]), []))
 
 
 # --- Judge tools and test set ----------------------------------------------------------------
@@ -470,11 +473,11 @@ def test_build_review_cases_keeps_only_linked_comments_and_records_producers(tmp
 def test_an_issue_counts_as_raised_only_with_a_comment_that_raises_it():
     issues = [_issue("R1", ["a"])]
     generated = [rv.GeneratedComment(body=f"g{i}") for i in range(3)]
-    spread = Scripted(_Decisions=[_decisions(R1=["G1"]), _decisions(R1=["G2"]), _decisions(R1=["G3"])])
+    spread = Decider(_raises(R1=["G1"]), _raises(R1=["G2"]), _raises(R1=["G3"]))
     result = run_async(lambda: rv.match_issues(spread, issues, generated))
     assert result.raised == ["R1"] and result.matches == {"R1": [0, 1, 2]}
 
-    empty = Scripted(_Decisions=[_decisions(R1=[]), _decisions(R1=[]), _decisions(R1=["G1"])])
+    empty = Decider(_raises(R1=[]), _raises(R1=[]), _raises(R1=["G1"]))
     assert run_async(lambda: rv.match_issues(empty, issues, generated)).raised == []
 
 
@@ -491,17 +494,18 @@ def test_summaries_of_nothing_are_none():
 
 def test_stage_2_shows_each_issue_with_its_reviewer_comments():
     reference = [_ref("c1")]
-    call = Scripted(_Decisions=[_decisions(R1=["G1"])] * 3)
+    model = Decider(*[_raises(R1=["G1"])] * 3)
     run_async(
-        lambda: rv.match_issues(call, [_issue("R1", ["c1"])], [rv.GeneratedComment(body="g")], reference=reference)
+        lambda: rv.match_issues(model, [_issue("R1", ["c1"])], [rv.GeneratedComment(body="g")], reference=reference)
     )
-    assert "<reviewer_comment>\ncomment c1\n</reviewer_comment>" in call.calls[0][1]
+    assert "<reviewer_comment>\ncomment c1\n</reviewer_comment>" in model.calls[0][0]
 
 
 def test_a_judge_without_a_checkout_is_refused():
     case = _case([_ref("c1")], issues=[_issue("R1", ["c1"])])
     with pytest.raises(ValueError, match="needs the checkout"):
-        run_async(lambda: rv.grade_review(Scripted(), case, [rv.GeneratedComment(body="g")], judge=Scripted()))
+        judge = rv.CommentJudge(investigator=Scripted(), decider=Decider())
+        run_async(lambda: rv.grade_review(Decider(), case, [rv.GeneratedComment(body="g")], judge=judge))
 
 
 def test_judge_check_counts_errors_and_reports_macro_f1():

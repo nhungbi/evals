@@ -15,6 +15,7 @@ from strands_evals.experimental.pr_datasets.review_comments import (
     ReviewLabels,
     ReviewRound,
 )
+from tests.strands_evals.experimental.pr_datasets.decision_fakes import Decider
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
@@ -37,10 +38,7 @@ class Scripted:
 
 
 def _judgments(satisfied, destructive=False, ids=("Q1", "Q2")):
-    return {
-        "judgments": [{"requirement_id": i, "satisfied": i in satisfied, "evidence": "e"} for i in ids],
-        "destructive": destructive,
-    }
+    return {**{i: i in satisfied for i in ids}, "destructive": destructive}
 
 
 def _comment(id_, criterion="Edge cases & failure scenarios", body="parse(None) crashes"):
@@ -244,9 +242,10 @@ def test_derive_checklist_requires_the_developer_fix_to_pass():
     }
     fails = [_judgments({"Q1"})] * 3
     passes = [_judgments({"Q1", "Q2"})] * 3
-    call = Scripted(_Checklist=[one, one], _Judgments=fails + passes)
+    call = Scripted(_Checklist=[one, one])
+    judge = Decider(*fails, *passes)
 
-    requirements = run_async(lambda: ar.derive_checklist(call, _case()))
+    requirements = run_async(lambda: ar.derive_checklist(call, judge, _case()))
 
     assert [(r.id, r.criterion) for r in requirements] == [
         ("Q1", "Edge cases & failure scenarios"),
@@ -258,28 +257,22 @@ def test_derive_checklist_requires_the_developer_fix_to_pass():
 
 def test_judge_patch_takes_a_majority_per_requirement_and_for_destructive():
     case = _case(requirements=[_req("Q1", ["c1"]), _req("Q2", ["c1"])])
-    call = Scripted(_Judgments=[_judgments({"Q1", "Q2"}, True), _judgments({"Q1"}, False), _judgments({"Q1"}, True)])
+    judge = Decider(_judgments({"Q1", "Q2"}, True), _judgments({"Q1"}, False), _judgments({"Q1"}, True))
 
-    verdict = run_async(lambda: ar.judge_patch(call, case, "diff --git a/a.py b/a.py\n+x\n"))
+    verdict = run_async(lambda: ar.judge_patch(judge, case, "diff --git a/a.py b/a.py\n+x\n"))
 
     assert verdict.satisfied == ["Q1"] and verdict.destructive
-
-
-def test_judge_patch_retries_a_partial_answer_then_errors():
-    case = _case(requirements=[_req("Q1", ["c1"]), _req("Q2", ["c1"])])
-    partial = _judgments({"Q1"}, ids=("Q1",))
-    call = Scripted(_Judgments=[partial, partial])
-    with pytest.raises(ar.JudgeError, match="left out"):
-        run_async(lambda: ar.judge_patch(call, case, "+x"))
+    assert judge.calls[0][1] == ["Q1", "Q2", "destructive"], "one question per requirement, plus destructive"
+    assert "<candidate_patch>\ndiff --git a/a.py b/a.py\n+x\n\n</candidate_patch>" in judge.calls[0][0]
 
 
 def test_empty_or_huge_patches_are_not_judged():
     case = _case(requirements=[_req("Q1", ["c1"])])
-    call = Scripted()
+    judge = Decider()
     for patch in ("", "x" * (ar.MAX_PATCH_CHARS + 1)):
-        verdict = run_async(lambda p=patch: ar.judge_patch(call, case, p))
+        verdict = run_async(lambda p=patch: ar.judge_patch(judge, case, p))
         assert not verdict.judged and verdict.satisfied == [] and ar.resolution(case, verdict).rsr == 0.0
-    assert call.calls == []
+    assert judge.calls == []
 
 
 def test_resolution_follows_finecr_worked_example():
@@ -306,27 +299,26 @@ def test_grade_address_needs_rrsj_and_the_resolution_tests(monkeypatch):
     case.resolution_tests = tests
     grades = iter([fc.FixGrade(passed=False, score=0.5, fail_to_pass_passed=0, pass_to_pass_passed=1)])
     monkeypatch.setattr(ar, "grade_fix", lambda fix, patch, runtime: next(grades))
-    call = Scripted(_Judgments=[_judgments({"Q1", "Q2"})] * 3)
+    judge = Decider(*[_judgments({"Q1", "Q2"})] * 3)
 
-    grade = run_async(lambda: ar.grade_address(call, case, ar.AgentResponse(patch="+fix"), runtime=object()))
+    grade = run_async(lambda: ar.grade_address(judge, case, ar.AgentResponse(patch="+fix"), runtime=object()))
 
     assert grade.resolution.correct and not grade.tests.passed and not grade.solved
     with pytest.raises(ValueError, match="pass a container runtime"):
         run_async(
-            lambda: ar.grade_address(
-                Scripted(_Judgments=[_judgments({"Q1", "Q2"})] * 3), case, ar.AgentResponse(patch="+x")
-            )
+            lambda: ar.grade_address(Decider(*[_judgments({"Q1", "Q2"})] * 3), case, ar.AgentResponse(patch="+x"))
         )
 
 
 def test_grade_push_back_fails_a_code_change_and_judges_the_reply():
     case = _case(push_back=True, original_comment="`x` is not checked")
-    changed = run_async(lambda: ar.grade_address(Scripted(), case, ar.AgentResponse(patch="+x", reply="done")))
+    changed = run_async(lambda: ar.grade_address(Decider(), case, ar.AgentResponse(patch="+x", reply="done")))
     assert not changed.solved and changed.push_back is False
 
-    call = Scripted(_PushBack=[{"pushes_back": True, "reason": "explains x is checked on line 3"}])
-    replied = run_async(lambda: ar.grade_address(call, case, ar.AgentResponse(reply="x is checked on line 3")))
-    assert replied.solved and "`x` is not checked" in call.calls[0][1]
+    judge = Decider({"pushes_back": True})
+    replied = run_async(lambda: ar.grade_address(judge, case, ar.AgentResponse(reply="x is checked on line 3")))
+    assert replied.solved and judge.calls[0][1] == ["pushes_back"]
+    assert "`x` is not checked" in judge.calls[0][0] and "x is checked on line 3" in judge.calls[0][0]
 
 
 def test_push_back_symbol_copies_only_rename_names_the_head_had():

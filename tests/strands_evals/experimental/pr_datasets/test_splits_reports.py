@@ -15,6 +15,7 @@ from strands_evals.experimental.pr_datasets.review_comments import (
     ReviewLabels,
     ReviewRound,
 )
+from tests.strands_evals.experimental.pr_datasets.decision_fakes import Decider
 
 CUTOFF = datetime(2026, 12, 10, tzinfo=timezone.utc)
 
@@ -87,9 +88,7 @@ class Scripted:
 
 def test_check_memorization_takes_the_strongest_rating_and_hides_gold_from_the_target():
     target = Scripted(_Answer=[{"answer": "no idea"}, {"answer": "if x is None: return None"}])
-    judge = Scripted(
-        _Rating=[{"severity": "none", "recalled": []}, {"severity": "strong", "recalled": ["the None check"]}]
-    )
+    judge = Decider({"severity": "none"}, {"severity": "strong"})
 
     check = run_async(
         lambda: splits.check_memorization(
@@ -100,7 +99,7 @@ def test_check_memorization_takes_the_strongest_rating_and_hides_gold_from_the_t
     assert check.severity == "strong" and check.contaminated
     assert [p.name for p in check.probes] == ["pr", "statement"]
     assert all("if x is None" not in prompt for _, prompt in target.calls)
-    assert "+    if x is None:" in judge.calls[1][1]
+    assert "+    if x is None:" in judge.calls[1][0] and judge.calls[1][1] == ["severity"]
 
 
 def test_probes_skip_the_statement_when_there_is_none():

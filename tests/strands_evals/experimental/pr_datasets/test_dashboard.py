@@ -87,4 +87,4 @@ def test_dashboard_shows_each_step_and_escapes_pr_text(tmp_path):
     models = _data(page)["step_models"]
     assert set(models) <= set(steps), "model badges only name real steps"
     assert [m["kind"] for m in models["Review rounds"]] == ["DecisionModel"]
-    assert {m["kind"] for m in models["Review cases"] if m.get("to_convert")} == {"DecisionModel"}
+    assert [m["kind"] for m in models["Review cases"]] == ["Agent", "DecisionModel"]

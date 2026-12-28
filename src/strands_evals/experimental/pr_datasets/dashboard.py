@@ -36,16 +36,15 @@ STEP_MODELS: dict[str, list[dict[str, Any]]] = {
     "Review rounds": [{"kind": "DecisionModel", "for": "screener, labeler, linker"}],
     "Review cases": [
         {"kind": "Agent", "for": "issue list; reading the repo for the right-or-wrong judge"},
-        {"kind": "DecisionModel", "for": "issue matching; right-or-wrong verdict", "to_convert": True},
+        {"kind": "DecisionModel", "for": "issue matching; right-or-wrong verdict"},
     ],
     "Address-review cases": [
         {"kind": "Agent", "for": "RRSJ checklist"},
-        {"kind": "DecisionModel", "for": "RRSJ requirement judge; push-back judge", "to_convert": True},
+        {"kind": "DecisionModel", "for": "RRSJ requirement judge; push-back judge"},
         {"kind": "container", "for": "resolution tests"},
     ],
 }
-"""What runs each step: every classification is a ``DecisionModel``; ``to_convert`` marks one the code still
-runs as an Agent."""
+"""What runs each step: every classification is a ``DecisionModel``; an Agent writes text or reads the repo."""
 
 
 def build_dashboard(
@@ -335,7 +334,6 @@ td .path { font-weight: 400; }
 .tag.DecisionModel { color: var(--data); background: color-mix(in srgb, var(--data) 10%, var(--card)); }
 .tag.Agent { color: var(--evals); background: color-mix(in srgb, var(--evals) 10%, var(--card)); }
 .tag.container { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, var(--card)); }
-.tag.to-convert { background: none; outline: 1px dashed currentColor; outline-offset: -1px; }
 .done { color: var(--good); } .partial { color: var(--warn); } .skipped { color: var(--bad); }
 .not-run { color: var(--ink3); }
 .dots { display: flex; gap: 5px; padding-top: 4px; }
@@ -373,8 +371,6 @@ __THEME__
     <div class="stats" id="funnel"></div>
     <div class="legend">
       <span><span class="tag DecisionModel">DecisionModel</span> classifies</span>
-      <span><span class="tag DecisionModel to-convert">DecisionModel</span> classifies; the code still runs it as an
-        Agent</span>
       <span><span class="tag Agent">Agent</span> writes text or uses repo tools</span>
       <span><span class="tag container">container</span> needs Docker or Finch</span>
     </div>
@@ -419,9 +415,7 @@ function kinds(name) {
   if (!models.length) return null;
   const box = el("div", {class: "kinds"});
   for (const m of models) {
-    const note = m.to_convert ? " (the code still runs it as an Agent)" : "";
-    box.append(el("span", {class: "tag " + m.kind + (m.to_convert ? " to-convert" : ""), text: m.kind,
-                           title: m.for + note}));
+    box.append(el("span", {class: "tag " + m.kind, text: m.kind, title: m.for}));
   }
   return box;
 }

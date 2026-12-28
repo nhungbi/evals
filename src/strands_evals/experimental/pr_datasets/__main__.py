@@ -8,6 +8,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Literal
 
+from strands.decisions import DecisionModel
+
 from ..._async import run_async
 from .address_review import AddressCase, Requirement, build_address_cases, derive_checklist, push_back_cases
 from .change2task import build_change2task_case, modern_base
@@ -28,6 +30,7 @@ from .miner import mine_merged_prs
 from .records import PullRequestRecord
 from .reports import author_label, online_report
 from .review_cases import (
+    CommentJudge,
     Issue,
     ReviewCase,
     StructuredCall,
@@ -129,7 +132,9 @@ def main(argv: list[str] | None = None) -> int:
     address.add_argument("--work", type=Path, required=True, help="directory for clones, checkouts and test images")
     address.add_argument("--out", type=Path, required=True, help="directory to save one JSON file per case in")
     address.add_argument(
-        "--model", help="Bedrock model ID that writes each case's requirement checklist (RRSJ stage 1), once per case"
+        "--model",
+        help="Bedrock model ID that writes each case's requirement checklist (RRSJ stage 1, an agent) and checks "
+        "it on the developer's fix (as an LLMDecisionModel), once per case",
     )
     address.add_argument(
         "--runtime", help="docker-compatible CLI; with it, the linked commits' tests are validated as resolution tests"
@@ -162,7 +167,11 @@ def main(argv: list[str] | None = None) -> int:
     source = judge.add_mutually_exclusive_group(required=True)
     source.add_argument("--crjudgebench", type=Path, help="a CRJudgeBench JSONL split, e.g. test.jsonl")
     source.add_argument("--cases", type=Path, help="directory `review-cases` wrote")
-    judge.add_argument("--model", required=True, help="Bedrock model ID for the judge")
+    judge.add_argument(
+        "--model",
+        required=True,
+        help="Bedrock model ID for the judge: the agent that reads the code and the LLMDecisionModel that decides",
+    )
     judge.add_argument("--work", type=Path, required=True, help="directory for clones and checkouts")
     judge.add_argument("--limit", type=_positive, help="first N examples only")
     judge.add_argument("--out", type=Path, required=True, help="JSON file for the summary and each verdict")
@@ -321,6 +330,7 @@ def _review_cases(args: argparse.Namespace) -> int:
 def _address_cases(args: argparse.Namespace) -> int:
     records = {(r.repo, r.number): r for r in load_records(args.store)}
     call = agent_call(args.model) if args.model else None
+    judge = llm_judge(args.model) if args.model else None
     runtime = ContainerRuntime(args.runtime) if args.runtime else None
     args.out.mkdir(parents=True, exist_ok=True)
     counts: Counter[str] = Counter()
@@ -331,12 +341,12 @@ def _address_cases(args: argparse.Namespace) -> int:
             sys.stderr.write(f"no record for {labels.repo}#{labels.pr} in {args.store}; skipped\n")
             continue
         for case in build_address_cases(labels, record, args.work / "clones", args.work / "tests", runtime):
-            if call is not None:
+            if call is not None and judge is not None:
                 tree = checkout_head(
                     case.repo, case.head_sha, args.work / "clones", args.work / "checkouts" / case.case_id
                 )
                 try:
-                    case.requirements = _checklist(call, case, tree)
+                    case.requirements = _checklist(call, judge, case, tree)
                 except Exception as error:  # one case's bad checklist or failed call doesn't end the run
                     logging.warning("case=<%s> | no checklist, skipped: %s", case.case_id, error)
                     counts["skipped with no checklist"] += 1
@@ -350,8 +360,8 @@ def _address_cases(args: argparse.Namespace) -> int:
     return 0
 
 
-def _checklist(call: StructuredCall, case: AddressCase, tree: Path) -> list[Requirement]:
-    return run_async(lambda: derive_checklist(call, case, tree))
+def _checklist(call: StructuredCall, judge: DecisionModel, case: AddressCase, tree: Path) -> list[Requirement]:
+    return run_async(lambda: derive_checklist(call, judge, case, tree))
 
 
 def _derive(call: StructuredCall, case: ReviewCase, tree: Path) -> list[Issue]:
@@ -395,9 +405,8 @@ def _judge_check(args: argparse.Namespace) -> int:
         examples = [e for case in cases for e in adversarial_examples(case)]
     examples = examples[: args.limit]
     clones, trees = args.work / "clones", args.work / "trees"
-    check, verdicts = run_async(
-        lambda: check_judge(agent_call(args.model), examples, lambda e: example_tree(e, clones, trees))
-    )
+    judge = CommentJudge(investigator=agent_call(args.model), decider=llm_judge(args.model))
+    check, verdicts = run_async(lambda: check_judge(judge, examples, lambda e: example_tree(e, clones, trees)))
     args.out.write_text(
         json.dumps(
             {
