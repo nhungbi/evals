@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from ..._async import run_async
+from .address_review import AddressCase, Requirement, build_address_cases, derive_checklist, push_back_cases
 from .change2task import build_change2task_case, modern_base
 from .environment import ContainerRuntime, check_environment, ensure_clone
 from .fix_cases import (
@@ -33,6 +34,7 @@ from .review_cases import (
     build_review_cases,
     check_judge,
     checkout,
+    checkout_head,
     derive_issues,
     example_tree,
     load_crjudgebench,
@@ -115,6 +117,20 @@ def main(argv: list[str] | None = None) -> int:
     cases.add_argument(
         "--model", help="Bedrock model ID that turns each case's comments into issues (FineCR stage 1), once per case"
     )
+    address = commands.add_parser(
+        "address-cases",
+        help="build address-review cases (task type 3) and push-back cases from `review-labels --model` output",
+    )
+    address.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
+    address.add_argument("--labels", type=Path, required=True, help="directory `review-labels --model` wrote")
+    address.add_argument("--work", type=Path, required=True, help="directory for clones, checkouts and test images")
+    address.add_argument("--out", type=Path, required=True, help="directory to save one JSON file per case in")
+    address.add_argument(
+        "--model", help="Bedrock model ID that writes each case's requirement checklist (RRSJ stage 1), once per case"
+    )
+    address.add_argument(
+        "--runtime", help="docker-compatible CLI; with it, the linked commits' tests are validated as resolution tests"
+    )
     judge = commands.add_parser(
         "judge-check",
         help="measure the right-or-wrong judge on CRJudgeBench rows or on wrong copies of review cases' comments",
@@ -137,6 +153,8 @@ def main(argv: list[str] | None = None) -> int:
         return _review_labels(args)
     if args.command == "review-cases":
         return _review_cases(args)
+    if args.command == "address-cases":
+        return _address_cases(args)
     if args.command == "judge-check":
         return _judge_check(args)
     new = mine_merged_prs(GitHubClient(), args.repo, args.limit, path_prefix=args.path_prefix)
@@ -256,6 +274,37 @@ def _review_cases(args: argparse.Namespace) -> int:
             built += 1
     sys.stdout.write(f"saved {built} review cases in {args.out}{'' if call else ' (no issues without --model)'}\n")
     return 0
+
+
+def _address_cases(args: argparse.Namespace) -> int:
+    records = {(r.repo, r.number): r for r in load_records(args.store)}
+    call = agent_call(args.model) if args.model else None
+    runtime = ContainerRuntime(args.runtime) if args.runtime else None
+    args.out.mkdir(parents=True, exist_ok=True)
+    counts: Counter[str] = Counter()
+    for path in sorted(args.labels.glob("*.json")):
+        labels = ReviewLabels.model_validate_json(path.read_text())
+        record = records.get((labels.repo, labels.pr))
+        if record is None:
+            sys.stderr.write(f"no record for {labels.repo}#{labels.pr} in {args.store}; skipped\n")
+            continue
+        for case in build_address_cases(labels, record, args.work / "clones", args.work / "tests", runtime):
+            if call is not None:
+                tree = checkout_head(
+                    case.repo, case.head_sha, args.work / "clones", args.work / "checkouts" / case.case_id
+                )
+                case.requirements = _checklist(call, case, tree)
+            counts["cases"] += 1
+            counts["with resolution tests"] += case.resolution_tests is not None
+            for c in [case, *push_back_cases(case)]:
+                counts["push-back"] += c.push_back
+                (args.out / f"{c.case_id}.json").write_text(c.model_dump_json(indent=2))
+    sys.stdout.write(f"saved in {args.out}: {dict(counts)}{'' if call else ' (no checklists without --model)'}\n")
+    return 0
+
+
+def _checklist(call: StructuredCall, case: AddressCase, tree: Path) -> list[Requirement]:
+    return run_async(lambda: derive_checklist(call, case, tree))
 
 
 def _derive(call: StructuredCall, case: ReviewCase, tree: Path) -> list[Issue]:

@@ -1,0 +1,326 @@
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from strands_evals._async import run_async
+from strands_evals.experimental.pr_datasets import address_review as ar
+from strands_evals.experimental.pr_datasets import fix_cases as fc
+from strands_evals.experimental.pr_datasets.records import Author, AuthorType, Commit, PullRequestRecord
+from strands_evals.experimental.pr_datasets.review_comments import (
+    Feedback,
+    LabeledComment,
+    Link,
+    ReviewLabels,
+    ReviewRound,
+)
+
+NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run([*GIT, "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+class Scripted:
+    """A ``StructuredCall`` that answers from ``replies[output_model_name]`` in order."""
+
+    def __init__(self, **replies):
+        self.replies = {k: list(v) for k, v in replies.items()}
+        self.calls = []
+
+    async def __call__(self, system, prompt, output, tools):
+        self.calls.append((output.__name__, prompt))
+        return output.model_validate(self.replies[output.__name__].pop(0))
+
+
+def _judgments(satisfied, destructive=False, ids=("Q1", "Q2")):
+    return {
+        "judgments": [{"requirement_id": i, "satisfied": i in satisfied, "evidence": "e"} for i in ids],
+        "destructive": destructive,
+    }
+
+
+def _comment(id_, criterion="Edge cases & failure scenarios", body="parse(None) crashes"):
+    return ar.CommentToAddress(id=id_, body=body, kind="inline", path="a.py", line=2, criterion=criterion)
+
+
+def _case(comments=None, requirements=(), **extra):
+    return ar.AddressCase(
+        case_id="address_x_0",
+        repo="o/r",
+        pr=1,
+        round_index=0,
+        title="t",
+        body="b",
+        head_sha="h",
+        comments=comments or [_comment("c1")],
+        developer_patch="diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,4 @@\n+    if x is None:\n",
+        requirements=list(requirements),
+        merged_at="",
+        **extra,
+    )
+
+
+def _req(id_, comments, criterion="Edge cases & failure scenarios"):
+    return ar.Requirement(id=id_, text=f"req {id_}", comment_ids=comments, criterion=criterion)
+
+
+# --- Building cases --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def pr(tmp_path, monkeypatch):
+    """Head c1 adds parse(); c2 fixes None in a.py, adds its test, and edits b.py; c3 only edits b.py."""
+    repo = tmp_path / "clone"
+    repo.mkdir()
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / "README.md").write_text("x\n")
+    (repo / "pyproject.toml").write_text("[project]\nname='x'\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "checkout", "-q", "-b", "pr")
+    (repo / "tests").mkdir()
+    (repo / "a.py").write_text("def parse(x):\n    return int(x)\n")
+    (repo / "b.py").write_text("B = 1\n")
+    (repo / "tests" / "test_a.py").write_text("def test_int():\n    pass\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "add parse")
+    c1 = _git(repo, "rev-parse", "HEAD")
+    (repo / "a.py").write_text("def parse(x):\n    if x is None:\n        return None\n    return int(x)\n")
+    (repo / "b.py").write_text("B = 2\n")
+    (repo / "tests" / "test_a.py").write_text("def test_int():\n    pass\n\n\ndef test_none():\n    pass\n")
+    _git(repo, "commit", "-q", "-am", "handle None")
+    c2 = _git(repo, "rev-parse", "HEAD")
+    (repo / "b.py").write_text("B = 3\n")
+    _git(repo, "commit", "-q", "-am", "b")
+    c3 = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+    merge = _git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(ar, "ensure_clone", lambda name, clones: repo)
+
+    def labeled(id_, kind="inline", link=(c2,), dropped=None, created=5):
+        feedback = Feedback(
+            id=id_,
+            kind=kind,
+            author=Author(login="rev", type=AuthorType.HUMAN),
+            body=f"about {id_}",
+            created_at=datetime(2026, 12, 1, 0, created, tzinfo=timezone.utc),
+            anchor_sha=c1,
+            path="a.py" if kind == "inline" else None,
+            line=2,
+        )
+        return LabeledComment(
+            feedback=feedback,
+            actionable=True,
+            criterion="Edge cases & failure scenarios",
+            defect=True,
+            link=Link(status="resolved", commits=list(link)) if link else Link(status="not resolved"),
+            dropped=dropped,
+        )
+
+    record = PullRequestRecord(
+        repo="o/r",
+        number=4,
+        url="u",
+        title="Add parse",
+        body="Body",
+        author=Author(login="dev"),
+        created_at=NOW,
+        merged_at=NOW,
+        base_ref="main",
+        base_sha="b",
+        head_sha=c3,
+        merge_commit_sha=merge,
+        files=["a.py", "b.py", "tests/test_a.py"],
+        commits=[Commit(sha=s, committed_at=NOW, message="m") for s in (c1, c2, c3)],
+    )
+
+    def labels(*comments):
+        round_ = ReviewRound(
+            index=0, head_sha=c1, commits=[c1], later_commits=[c2, c3], pr_files=record.files, comments=list(comments)
+        )
+        return ReviewLabels(repo="o/r", pr=4, title="Add parse", author=record.author, merged_at=NOW, rounds=[round_])
+
+    return record, labels, labeled, (c1, c2, c3)
+
+
+class FakeRuntime:
+    def __init__(self, reports):
+        self.reports = list(reports)
+        self.built = []
+
+    def build(self, context, tag):
+        self.built.append(tag)
+
+    def run(self, tag, command, mounts=None, timeout=None, user=None, **kwargs):
+        report = self.reports.pop(0)
+        cases = "".join(
+            f'<testcase classname="tests.test_a" name="{n}">{"<failure/>" if o == "failed" else ""}</testcase>'
+            for n, o in report.items()
+        )
+        stdout = f"log\n{fc._JUNIT_MARKER}\n<testsuites><testsuite>{cases}</testsuite></testsuites>"
+        return subprocess.CompletedProcess([], 1, stdout=stdout, stderr="")
+
+
+def test_build_address_cases_limits_the_fix_to_the_commented_file(pr, tmp_path):
+    record, labels, labeled, (c1, c2, c3) = pr
+    (case,) = ar.build_address_cases(
+        labels(labeled("i1"), labeled("d0", kind="discussion", link=None, dropped="not acted on", created=1)),
+        record,
+        tmp_path / "clones",
+    )
+
+    assert case.head_sha == c1 and [c.id for c in case.comments] == ["i1"]
+    assert "a.py" in case.developer_patch and "b.py" not in case.developer_patch
+    assert "test_none" not in case.developer_patch and case.resolution_tests is None
+    assert case.context == ["rev: about d0"]
+    assert set(case.agent_view()) == {"case_id", "title", "description", "comments"}
+    assert "criterion" not in case.agent_view()["comments"][0]
+
+
+def test_build_address_cases_validates_resolution_tests(pr, tmp_path):
+    record, labels, labeled, _ = pr
+    before = {"test_int": "passed", "test_none": "failed"}
+    after = {"test_int": "passed", "test_none": "passed"}
+    runtime = FakeRuntime([before, after, after, after])
+
+    (case,) = ar.build_address_cases(labels(labeled("i1")), record, tmp_path / "clones", tmp_path / "work", runtime)
+
+    tests = case.resolution_tests
+    assert tests is not None and tests.test_files == ["tests/test_a.py"]
+    assert (tests.fail_to_pass, tests.pass_to_pass) == (["tests.test_a::test_none"], ["tests.test_a::test_int"])
+    assert "test_none" in tests.test_patch and tests.source_patch == case.developer_patch
+
+
+def test_general_comment_fix_covers_every_file_the_linked_commit_changed(pr, tmp_path):
+    record, labels, labeled, _ = pr
+    (case,) = ar.build_address_cases(labels(labeled("g1", kind="discussion")), record, tmp_path / "clones")
+    assert "a.py" in case.developer_patch and "b.py" in case.developer_patch
+
+
+def test_rounds_whose_link_changed_only_tests_are_skipped(pr, tmp_path, monkeypatch):
+    record, labels, labeled, _ = pr
+    monkeypatch.setattr(ar, "_linked_files", lambda clone, round_, kept: ["tests/test_a.py"])
+    assert ar.build_address_cases(labels(labeled("i1")), record, tmp_path / "clones") == []
+
+
+def test_push_back_cases_replace_one_comment_with_a_wrong_copy():
+    case = _case([_comment("c1", body="`x` is not checked"), _comment("c2", body="Rename it")])
+
+    (pushed,) = ar.push_back_cases(case)
+
+    assert pushed.push_back and pushed.push_back_kind == "negation"
+    assert [c.body for c in pushed.comments] == ["`x` is checked"]
+    assert pushed.original_comment == "`x` is not checked" and pushed.case_id.endswith("_pushback_c1_negation")
+
+
+# --- RRSJ ------------------------------------------------------------------------------------
+
+
+def test_checklist_errors():
+    comments = [_comment("c1"), _comment("c2")]
+    out = ar._RequirementOut
+    assert ar.checklist_errors([out(id="Q1", text="x", comment_ids=["c1", "c2"])], comments) == []
+    assert ar.checklist_errors([out(id="Q1", text="", comment_ids=["zz"])], comments) == [
+        "Q1 has no text",
+        "Q1 names unknown comments ['zz']",
+        "comments not covered by any requirement: ['c1', 'c2']",
+    ]
+
+
+def test_derive_checklist_requires_the_developer_fix_to_pass():
+    one = {
+        "requirements": [
+            {"id": "Q1", "text": "a", "comment_ids": ["c1"]},
+            {"id": "Q2", "text": "b", "comment_ids": ["c1"]},
+        ]
+    }
+    fails = [_judgments({"Q1"})] * 3
+    passes = [_judgments({"Q1", "Q2"})] * 3
+    call = Scripted(_Checklist=[one, one], _Judgments=fails + passes)
+
+    requirements = run_async(lambda: ar.derive_checklist(call, _case()))
+
+    assert [(r.id, r.criterion) for r in requirements] == [
+        ("Q1", "Edge cases & failure scenarios"),
+        ("Q2", "Edge cases & failure scenarios"),
+    ]
+    retry = [p for name, p in call.calls if name == "_Checklist"][1]
+    assert "the developer's fix doesn't satisfy ['Q2']" in retry
+
+
+def test_judge_patch_takes_a_majority_per_requirement_and_for_destructive():
+    case = _case(requirements=[_req("Q1", ["c1"]), _req("Q2", ["c1"])])
+    call = Scripted(_Judgments=[_judgments({"Q1", "Q2"}, True), _judgments({"Q1"}, False), _judgments({"Q1"}, True)])
+
+    verdict = run_async(lambda: ar.judge_patch(call, case, "diff --git a/a.py b/a.py\n+x\n"))
+
+    assert verdict.satisfied == ["Q1"] and verdict.destructive
+
+
+def test_judge_patch_retries_a_partial_answer_then_errors():
+    case = _case(requirements=[_req("Q1", ["c1"]), _req("Q2", ["c1"])])
+    partial = _judgments({"Q1"}, ids=("Q1",))
+    call = Scripted(_Judgments=[partial, partial])
+    with pytest.raises(ar.JudgeError, match="left out"):
+        run_async(lambda: ar.judge_patch(call, case, "+x"))
+
+
+def test_empty_or_huge_patches_are_not_judged():
+    case = _case(requirements=[_req("Q1", ["c1"])])
+    call = Scripted()
+    for patch in ("", "x" * (ar.MAX_PATCH_CHARS + 1)):
+        verdict = run_async(lambda p=patch: ar.judge_patch(call, case, p))
+        assert not verdict.judged and verdict.satisfied == [] and ar.resolution(case, verdict).rsr == 0.0
+    assert call.calls == []
+
+
+def test_resolution_follows_finecr_worked_example():
+    """FineCR 4.3.3: C1 gives Q1 and Q2, C2 gives Q3; the patch satisfies Q1 and Q2."""
+    case = _case(
+        comments=[_comment("a", criterion="C1"), _comment("b", criterion="C2")],
+        requirements=[_req("Q1", ["a"], "C1"), _req("Q2", ["a"], "C1"), _req("Q3", ["b"], "C2")],
+    )
+    result = ar.resolution(case, ar.PatchVerdict(satisfied=["Q1", "Q2"], destructive=False))
+
+    assert result.rsr == pytest.approx(2 / 3) and not result.correct and result.resolved_comments == ["a"]
+    assert result.by_criterion == {"C1": (1.0, True), "C2": (0.0, False)}
+    destructive = ar.resolution(case, ar.PatchVerdict(satisfied=["Q1", "Q2", "Q3"], destructive=True))
+    assert not destructive.correct and destructive.by_criterion["C1"] == (1.0, False)
+    assert destructive.resolved_comments == []
+
+
+# --- Grading ---------------------------------------------------------------------------------
+
+
+def test_grade_address_needs_rrsj_and_the_resolution_tests(monkeypatch):
+    tests = fc.FixCase.model_construct(case_id="t")
+    case = _case(requirements=[_req("Q1", ["c1"]), _req("Q2", ["c1"])], resolution_tests=None)
+    case.resolution_tests = tests
+    grades = iter([fc.FixGrade(passed=False, score=0.5, fail_to_pass_passed=0, pass_to_pass_passed=1)])
+    monkeypatch.setattr(ar, "grade_fix", lambda fix, patch, runtime: next(grades))
+    call = Scripted(_Judgments=[_judgments({"Q1", "Q2"})] * 3)
+
+    grade = run_async(lambda: ar.grade_address(call, case, ar.AgentResponse(patch="+fix"), runtime=object()))
+
+    assert grade.resolution.correct and not grade.tests.passed and not grade.solved
+    with pytest.raises(ValueError, match="pass a container runtime"):
+        run_async(
+            lambda: ar.grade_address(
+                Scripted(_Judgments=[_judgments({"Q1", "Q2"})] * 3), case, ar.AgentResponse(patch="+x")
+            )
+        )
+
+
+def test_grade_push_back_fails_a_code_change_and_judges_the_reply():
+    case = _case(push_back=True, original_comment="`x` is not checked")
+    changed = run_async(lambda: ar.grade_address(Scripted(), case, ar.AgentResponse(patch="+x", reply="done")))
+    assert not changed.solved and changed.push_back is False
+
+    call = Scripted(_PushBack=[{"pushes_back": True, "reason": "explains x is checked on line 3"}])
+    replied = run_async(lambda: ar.grade_address(call, case, ar.AgentResponse(reply="x is checked on line 3")))
+    assert replied.solved and "`x` is not checked" in call.calls[0][1]

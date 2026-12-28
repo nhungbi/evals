@@ -1,5 +1,6 @@
 """Build coding and code review datasets from merged strands-agents PRs. See plan.md."""
 
+from .address_review import AddressCase, AgentResponse, build_address_cases, grade_address, push_back_cases
 from .change2task import ChangeProfile, ReconstructionRequest, build_change2task_case, modern_base
 from .environment import (
     DENIED_HOSTS,
@@ -34,6 +35,11 @@ from .store import load_records, save_records
 from .tagger import classify_author, tag_records
 
 __all__ = [
+    "AddressCase",
+    "AgentResponse",
+    "build_address_cases",
+    "grade_address",
+    "push_back_cases",
     "DENIED_HOSTS",
     "CRITERIA",
     "Author",

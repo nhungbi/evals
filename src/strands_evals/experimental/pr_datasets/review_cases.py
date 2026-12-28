@@ -181,12 +181,18 @@ def build_review_cases(labels: ReviewLabels, record: PullRequestRecord, clones: 
 
 def checkout(case: ReviewCase, clones: Path, dest: Path) -> Path:
     """Write the head tree to ``dest/repo`` (no ``.git``) and the diff to ``dest/review.patch``; return the tree."""
-    clone = ensure_clone(case.repo, clones)
-    ensure_commit(clone, case.head_sha)
+    tree = checkout_head(case.repo, case.head_sha, clones, dest)
+    (dest / "review.patch").write_text(case.diff)
+    return tree
+
+
+def checkout_head(repo: str, head_sha: str, clones: Path, dest: Path) -> Path:
+    """Write the tree at ``head_sha`` to ``dest/repo``, with no ``.git``, once; return it."""
+    clone = ensure_clone(repo, clones)
+    ensure_commit(clone, head_sha)
     tree = dest / "repo"
     if not tree.exists():
-        export_tree(clone, case.head_sha, tree)
-    (dest / "review.patch").write_text(case.diff)
+        export_tree(clone, head_sha, tree)
     return tree
 
 
@@ -299,7 +305,7 @@ def _stage1_prompt(case: ReviewCase, tree: Path | None) -> str:
     blocks = []
     for c in case.reference:
         where = f"file: {c.path}, line: {c.line}\n" if c.path else "general comment\n"
-        code = f"<code_at_head>\n{_nearby(tree, c.path, c.line)}\n</code_at_head>\n" if tree and c.path else ""
+        code = f"<code_at_head>\n{nearby_code(tree, c.path, c.line)}\n</code_at_head>\n" if tree and c.path else ""
         hunk = f"<diff_hunk>\n{c.diff_hunk}\n</diff_hunk>\n" if c.diff_hunk else ""
         blocks.append(
             f"<comment id={c.id!r} criterion={c.criterion!r}>\n{where}{hunk}{code}<text>\n{c.body}\n</text>\n</comment>"
@@ -392,7 +398,7 @@ def _stage2_prompt(
     comment_blocks = []
     for index, g in generated:
         where = f"file: {g.path}, line: {g.line}\n" if g.path else "general comment\n"
-        code = f"<nearby_code>\n{_nearby(tree, g.path, g.line)}\n</nearby_code>\n" if tree and g.path else ""
+        code = f"<nearby_code>\n{nearby_code(tree, g.path, g.line)}\n</nearby_code>\n" if tree and g.path else ""
         comment_blocks.append(f"<generated id='G{index + 1}'>\n{where}{code}<text>\n{g.body}\n</text>\n</generated>")
     return (
         f"<reviewer_issues>\n{issue_blocks}\n</reviewer_issues>\n\n<generated_review>\n"
@@ -876,7 +882,7 @@ def agent_call(model_id: str, max_turns: int = JUDGE_MAX_TURNS) -> StructuredCal
 # --- Helpers ----------------------------------------------------------------------------------
 
 
-def _nearby(tree: Path | None, path: str | None, line: int | None) -> str:
+def nearby_code(tree: Path | None, path: str | None, line: int | None) -> str:
     if tree is None or path is None:
         return ""
     file = (tree / path).resolve()

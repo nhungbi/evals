@@ -310,6 +310,22 @@ Not done yet:
 2. RRSJ, plus resolution tests where they exist.
 3. Push-back cases.
 
+Status: code done; RRSJ and the push-back judge are tested with scripted fakes only (Bedrock credentials and the judge model are needed), and resolution tests with a fake container runtime. Run `address-cases --store DIR --labels DIR --work WORK --out DIR [--model ID] [--runtime docker]` on `review-labels --model` output. `--model` writes each case's checklist; `--runtime` validates resolution tests. Grading an agent's response is `grade_address` from Python.
+
+`address_review.py`, by source:
+- **Cases (FineCR 3.7, 4.3.1):** one per used round with an acted-on kept comment. The agent gets a checkout of the round's head, the PR title and description, and the comments (file, line, diff hunk, text, earlier replies); criteria, producers and defect flags stay with the grader. The developer's fix is the diff from the head to the newest linked commit over the files the linked commits changed (for an inline comment, only its file), tests left out. FineCR checked every fix by hand so it holds only the requested changes; this one can also hold other edits to those files, and RRSJ uses it only as one possible solution. A round whose linked commits changed only tests is skipped. Discussion comments posted in the round before its kept comments are passed to the checklist step to resolve references only, as in FineCR.
+- **RRSJ stage 1 (FineCR 4.3.2):** yes/no requirements on the outcome, each tagged with its comments; rules check unique IDs, known comments and full coverage. Each requirement takes its comments' criterion. The checklist is then judged on the developer's fix, which must satisfy every requirement with no destructive change, as FineCR checks; a list that fails a rule or the developer check goes back with the problems (3 tries; the retry is Kiro's, FineCR doesn't say what it does).
+- **RRSJ stage 2:** the judge sees the comments, checklist, candidate patch, head code around the commented and changed lines, and the developer's patch as one possible solution. It returns satisfied or not per requirement with evidence, and a destructive-change flag (FineCR's list: removing or weakening unrelated tests, deleting validation or error handling outside the request, a stub, a disabled check; a requested removal isn't destructive). Three runs; each requirement and the flag take a majority. An answer that leaves out requirements is asked again once, then raises `JudgeError` (FineCR records a judge error). FineCR varies the seed per run; Bedrock models take no seed, so the runs differ only by sampling. An empty patch or one over 120,000 characters gets RSR 0 unjudged.
+- **Scores (FineCR equations 7-11):** RSR, CorrectRate (RSR 1 and no destructive change) and resolved comments per case, and RSR and correct per criterion, where a destructive change makes every criterion incorrect. FineCR's worked example is a test.
+- **Resolution tests (plan):** when the linked commits changed tests, those tests at the newest linked commit are validated at the head like a fix case (fail before the developer's fix, pass after it in all 3 reruns) and kept as a `FixCase`, so `grade_fix` runs them on the agent's patch with the fix grader's isolation. A case is solved only if RRSJ says correct and these tests pass.
+- **Push-back cases (Kiro's idea):** for each comment with a negation or symbol copy (Phase 7's rules), a case whose only comment is that copy. Location copies are left out, since they need a manual check. The agent passes if its patch is empty and an LLM judge, shown the wrong and the original comment, finds that its reply says why the comment is wrong in terms of the code.
+
+Not done yet:
+- **Any live run:** checklists, RRSJ and the push-back judge need Bedrock credentials and the judge model.
+- **Container runs of resolution tests:** need Docker or Finch.
+- **The agent harness:** something that gives Strandly the head checkout and `agent_view()` and returns its patch and reply (`AgentResponse`).
+- **A check of the developer's fix:** since it isn't checked by hand, a sample of cases should be read to see how often it holds unrequested changes.
+
 **Phase 9: Split and report**
 1. Date split, Strandly PRs to training, related PRs together, memorization check.
 2. Reports per section 3, row 21.
