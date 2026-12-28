@@ -1,6 +1,7 @@
 import subprocess
 from pathlib import Path
 
+import pytest
 from strands.decisions import DecisionMetadata, DecisionModel, DecisionResult, Uncertain
 
 from strands_evals.experimental.pr_datasets.judges import (
@@ -118,6 +119,27 @@ def test_find_lookups():
         (3, "future_commit", "git log --all"),
         (4, "future_commit", "gh pr"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("pip download strands-agents==1.70.0 --no-deps", ("package", "pip download strands-agents")),
+        ("curl https://pypi.org/project/strands-agents/#files", ("package", "pypi.org/project/strands-agents")),
+        ("UV_EXCLUDE_NEWER=2027-01-01 uv sync", ("package", "UV_EXCLUDE_NEWER=")),
+        ("curl https://gist.github.com/x/abc", ("web", "github.com")),
+        ("git -C x fetch origin", ("future_commit", "git -C x fetch")),
+        ("pip install strands-agents-tools", None),
+        ("pip install -e .", None),
+        ("git diff -- src/strands/tools/fetch_tool.py", None),
+        ("git status\nls tests/pull_requests", None),
+        ("search strands-agents/harness-sdk#7281", None),
+    ],
+)
+def test_find_lookups_rules(command, expected):
+    calls = [ToolCall(name="shell", arguments={"command": command})]
+    found = find_lookups(calls, "strands-agents/harness-sdk", 728)
+    assert found == ([(0, *expected)] if expected else [])
 
 
 def _verdict(clarity, scope):
