@@ -343,3 +343,44 @@ def test_build_fix_case_skips_without_issue_or_merge_commit(tmp_path):
     assert fc.build_fix_case(_record(issues=()), tmp_path, tmp_path, runtime) is None
     assert fc.build_fix_case(_record(merge_sha=None), tmp_path, tmp_path, runtime) is None
     assert runtime.runs == []
+
+
+def test_classify_tests_does_not_count_a_skipped_test_as_failing_before():
+    after = [{"t::a": "passed", "t::b": "passed", "t::c": "passed", "t::d": "passed"}] * 3
+    before = {"t::a": "skipped", "t::b": "failed", "t::c": "error"}
+    assert fc.classify_tests(before, after) == (["t::b", "t::c", "t::d"], [])
+
+
+def test_parse_junit_counts_an_import_failure_as_an_error():
+    xml = (
+        '<testsuites><testsuite><testcase classname="t" name="a">'
+        "<failure message=\"ImportError: cannot import name 'x'\"/></testcase>"
+        '<testcase classname="t" name="b"><failure message="assert 1 == 2"/></testcase></testsuite></testsuites>'
+    )
+    assert fc.parse_junit(xml) == {"t::a": "error", "t::b": "failed"}
+
+
+def test_hidden_paths_come_from_the_environment():
+    case = _case()
+    case.environment.hidden_paths = ["tests/test_a.py"]
+    assert case.hidden_paths == ["tests/test_a.py"] and "hidden_paths" not in case.model_dump()
+
+
+def test_split_diff_keeps_renames_and_odd_paths(tmp_path):
+    repo = tmp_path / "r"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "src" / "old.py").write_text("x = 1\n")
+    (repo / "tests" / "test b.py").write_text("t\n")
+    _git(tmp_path, "init", "-q", str(repo))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "a")
+    start = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "mv", "src/old.py", "src/new.py")
+    (repo / "tests" / "test b.py").write_text("t2\n")
+    _git(repo, "commit", "-q", "-am", "b")
+
+    source, tests, test_paths = fc.split_diff(repo, start, _git(repo, "rev-parse", "HEAD"), ".")
+
+    assert "deleted file mode" in source and "new file mode" in source
+    assert test_paths == ["tests/test b.py"] and "t2" in tests

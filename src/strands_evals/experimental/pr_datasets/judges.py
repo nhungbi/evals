@@ -6,7 +6,7 @@ also reports per-answer probabilities. Each judge sees the problem statement, th
 the test patch (SWE-rebench V2's "Verified-E" setup, which had the highest precision) and answers
 two questions on SWE-bench Verified's 0-3 scales. A case passes a judge when both answers are 0
 or 1. An ``Uncertain`` answer fails it. The held-out test set needs every judge to pass the case;
-training cases need a majority.
+training cases can use ``passes(unanimous=False)``, a majority.
 
 ``calibrate`` measures a judge setup against SWE-bench Verified's human labels
 (``ensembled_annotations_public.csv`` from OpenAI's annotation release), as SWE-rebench V2 did.

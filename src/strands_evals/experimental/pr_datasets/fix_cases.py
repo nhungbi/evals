@@ -34,6 +34,7 @@ from .environment import (
     ensure_clone,
     ensure_commit,
     export_tree,
+    patch_paths,
     pre_merge_sha,
     spec_for,
     write_contexts,
@@ -84,6 +85,7 @@ GRADING_DIR = Path.home() / ".cache" / "pr-datasets" / "grading"
 
 _JUNIT_MARKER = "=====PR-DATASETS-JUNIT====="
 _APPLY_FAILED = 97
+_IMPORT_ERROR = re.compile(r"\s*(?:E\s+)?(?:ImportError|ModuleNotFoundError)\b")
 
 Construction = Literal["pre-merge", "patch-reversal", "code-mapping", "agent-reconstruction"]
 """How the start state was made: the PR's own pre-merge commit, or a Change2Task level (L1, L2, L3)."""
@@ -95,7 +97,6 @@ class FixCase(BaseModel):
     Attributes:
         start_sha: The pre-merge commit, or for a Change2Task case the modern base the task state is built on.
         test_files: Repo-relative test modules the test patch touches; run for grading.
-        hidden_paths: Test files that exist at the start commit; removed from the agent image.
         task_patch: Change2Task only: the patch that turns ``start_sha`` into the task state (before
             the test files are removed). ``source_patch`` is its inverse.
         fidelity: Change2Task only: profile fidelity of ``source_patch`` against the PR's own source change.
@@ -111,7 +112,6 @@ class FixCase(BaseModel):
     source_patch: str
     test_patch: str
     test_files: list[str]
-    hidden_paths: list[str] = Field(default_factory=list)
     fail_to_pass: list[str]
     pass_to_pass: list[str]
     pr_author_type: AuthorType | None = None
@@ -124,6 +124,11 @@ class FixCase(BaseModel):
     task_patch: str = ""
     fidelity: float | None = None
     leftover_hints: list[LeftoverHint] = Field(default_factory=list)
+
+    @property
+    def hidden_paths(self) -> list[str]:
+        """Test files that exist at the start commit; removed from the agent image."""
+        return self.environment.hidden_paths
 
     @property
     def interface_hint(self) -> str | None:
@@ -185,24 +190,34 @@ def problem_statement(record: PullRequestRecord) -> str | None:
 def split_diff(clone: Path, start_sha: str, end_sha: str, package_dir: str) -> tuple[str, str, list[str]]:
     """Split the diff inside ``package_dir`` into (source patch, test patch, changed test paths)."""
     scope = [] if package_dir == "." else [package_dir]
-    changed = _git(clone, "diff", "--name-only", start_sha, end_sha, "--", *scope).split()
+    changed = [
+        p
+        for p in _git(clone, "diff", "--name-only", "-z", "--no-renames", start_sha, end_sha, "--", *scope).split("\0")
+        if p
+    ]
     tests = [p for p in changed if is_test_path(p)]
     sources = [p for p in changed if not is_test_path(p)]
 
     def diff(paths: list[str]) -> str:
-        return _git(clone, "diff", "--binary", start_sha, end_sha, "--", *paths) if paths else ""
+        return _git(clone, "diff", "--binary", "--no-renames", start_sha, end_sha, "--", *paths) if paths else ""
 
     return diff(sources), diff(tests), tests
 
 
 def parse_junit(xml: str) -> dict[str, str]:
-    """Map ``classname::name`` to ``passed``, ``failed`` (an assertion), ``error`` or ``skipped``."""
+    """Map ``classname::name`` to ``passed``, ``failed`` (an assertion), ``error`` or ``skipped``.
+
+    A failure raised by an import (``ImportError``, ``ModuleNotFoundError``) is an ``error``, as in
+    Change2Task's lifecycle: it shows something is missing, not that the behavior is wrong.
+    """
     outcomes: dict[str, str] = {}
     for case in ET.fromstring(xml).iter("testcase"):
         test_id = f"{case.get('classname', '')}::{case.get('name', '')}"
-        if case.find("error") is not None:
+        failure = case.find("failure")
+        import_failure = failure is not None and _IMPORT_ERROR.match(failure.get("message", ""))
+        if case.find("error") is not None or import_failure:
             outcomes[test_id] = "error"
-        elif case.find("failure") is not None:
+        elif failure is not None:
             outcomes[test_id] = "failed"
         elif case.find("skipped") is not None:
             outcomes[test_id] = "skipped"
@@ -261,7 +276,8 @@ def run_tests(
 def classify_tests(before: dict[str, str], after_runs: list[dict[str, str]]) -> tuple[list[str], list[str]]:
     """(fail-to-pass, pass-to-pass); a test must pass in every run after the fix, so flaky tests drop out."""
     stable = set.intersection(*(set(t for t, o in run.items() if o == "passed") for run in after_runs))
-    fail_to_pass = sorted(t for t in stable if before.get(t) != "passed")
+    # Missing before counts as failing: a test module that doesn't import before the fix reports nothing.
+    fail_to_pass = sorted(t for t in stable if before.get(t) in (None, "failed", "error"))
     pass_to_pass = sorted(t for t in stable if before.get(t) == "passed")
     return fail_to_pass, pass_to_pass
 
@@ -343,8 +359,7 @@ def build_fix_case(
     test_files = [p for p in changed_tests if is_test_module(p) and _exists_after(clone, record.merge_commit_sha, p)]
     if not test_files:
         return _skip(record, "test patch touches no test module")
-    source_paths = re.findall(r"^diff --git a/(\S+) b/", source_patch, flags=re.MULTILINE)
-    interfaces = changed_interfaces(clone, start, record.merge_commit_sha, source_paths)
+    interfaces = changed_interfaces(clone, start, record.merge_commit_sha, patch_paths(source_patch))
     source: Literal["issue", "generated"] = "issue"
     if statement is None:
         assert generate is not None
@@ -361,6 +376,10 @@ def build_fix_case(
             return fallback(record, statement, source)
         return _skip(record, runs)
     fail_to_pass, pass_to_pass = classify_tests(runs[0][0], runs[1])
+    if fallback is not None and not any(o == "passed" for run in runs[1] for o in run.values()):
+        # Everything errors even with the fix (dependency drift, a collection error): the start commit is broken.
+        logger.info("repo=<%s>, pr=<%d> | no test passes with the fix; trying the fallback", record.repo, record.number)
+        return fallback(record, statement, source)
     if not fail_to_pass:
         return _skip(record, "no test fails before the fix and passes after it")
 
@@ -375,7 +394,6 @@ def build_fix_case(
         source_patch=source_patch,
         test_patch=test_patch,
         test_files=test_files,
-        hidden_paths=spec.hidden_paths,
         fail_to_pass=fail_to_pass,
         pass_to_pass=pass_to_pass,
         pr_author_type=record.author.type,
@@ -441,18 +459,8 @@ def _task_dir(path: Path, files: dict[str, str]) -> Path:
 
 
 def _protected_paths(patch: str) -> list[str]:
-    """Paths in ``patch`` that the agent may not change: test paths and test config files.
-
-    Paths come from ``git apply --numstat -z``, which gives the new name of a renamed file (the one
-    ``--exclude`` matches) and handles spaces and quoted names; ``rename from`` lines add the old names.
-    """
-    with tempfile.TemporaryDirectory() as tmp:
-        numstat = subprocess.run(
-            ["git", "apply", "--numstat", "-z", "-"], input=patch, capture_output=True, text=True, cwd=tmp
-        ).stdout
-    paths = [entry.split("\t", 2)[2] for entry in numstat.split("\0") if entry.count("\t") >= 2]
-    paths += re.findall(r"^rename from (.+)$", patch, flags=re.MULTILINE)
-    return sorted({p for p in paths if is_test_path(p) or p.rsplit("/", 1)[-1] in TEST_CONFIG_FILES})
+    """Paths in ``patch`` that the agent may not change: test paths and test config files."""
+    return [p for p in patch_paths(patch) if is_test_path(p) or p.rsplit("/", 1)[-1] in TEST_CONFIG_FILES]
 
 
 def _exists_after(clone: Path, sha: str, path: str) -> bool:

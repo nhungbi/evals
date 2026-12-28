@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from strands import Agent
 from strands.models.model import Model
 
+from .environment import patch_paths
 from .quality import Interface
 
 GENERATOR_PROMPT = """\
@@ -60,7 +61,7 @@ def generate_statement(title: str, description: str, source_patch: str, model: M
 def find_leaks(statement: str, source_patch: str, interfaces: list[Interface]) -> list[StatementLeak]:
     """Changed file names, private names the patch defines, and added code lines that appear in ``statement``."""
     leaks = []
-    for path in sorted(set(re.findall(r"^diff --git a/(\S+) b/", source_patch, flags=re.MULTILINE))):
+    for path in patch_paths(source_patch):
         filename = path.rsplit("/", 1)[-1]
         if filename in statement:
             leaks.append(StatementLeak(kind="file", text=filename))

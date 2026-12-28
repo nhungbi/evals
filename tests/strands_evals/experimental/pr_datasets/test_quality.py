@@ -203,3 +203,23 @@ def test_calibrate_against_human_labels(tmp_path):
 
     assert (result.examples, result.true_rejections, result.false_rejections, result.missed_flaws) == (4, 1, 1, 1)
     assert (result.precision, result.recall) == (0.5, 0.5)
+
+
+def test_b2_needs_a_method_call_or_a_constructor_call():
+    get = Interface(kind="Method", qualname="Registry.get", path="src/strands/r.py", signature="get(self, k)")
+    init = Interface(
+        kind="Method", qualname="Agent.__init__", path="src/strands/a.py", signature="__init__(self, retry=3)"
+    )
+    dict_get = "+    assert result.get('status')\n"
+    assert tag_case("Tool lookup should not crash", "+    x = 1\n", [get, init]) == ([], [])
+    tags, hinted = tag_case("Tool lookup should not crash", dict_get + "+    agent = Agent(retry=3)\n", [get, init])
+    assert tags == ["B2"] and [i.qualname for i in hinted] == ["Registry.get", "Agent.__init__"]
+    assert tag_case("Agent should retry", "+    agent = Agent(retry=3)\n", [init]) == ([], [])
+
+
+def test_leakage_evaluator_reports_missing_input_as_not_applicable():
+    from strands_evals.experimental.pr_datasets.leakage import AnswerLeakageEvaluator
+    from strands_evals.types.evaluation import EvaluationData
+
+    (output,) = AnswerLeakageEvaluator().evaluate(EvaluationData(input="x", actual_trajectory=None, metadata={}))
+    assert output.not_applicable and output.could_not_evaluate

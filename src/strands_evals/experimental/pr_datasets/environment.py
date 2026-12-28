@@ -11,8 +11,10 @@ full access, since setup is trusted.
 """
 
 import logging
+import re
 import shlex
 import subprocess
+import tempfile
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -72,7 +74,8 @@ TIMED_OUT = 124
 """Exit code ``ContainerRuntime.run`` returns when a run timed out, as coreutils ``timeout`` does."""
 
 RUNNER_USER = "runner"
-"""Unprivileged account that grading runs tests as, so code under test can't change root-owned files."""
+"""Unprivileged account that grading runs tests as. It owns the repo and the test environment, so it
+only keeps code under test away from system files; a fresh container per run is the isolation."""
 
 _GIT_IDENTITY = "-c user.name=pr-datasets -c user.email=pr-datasets@localhost"
 
@@ -120,6 +123,23 @@ class EnvironmentSpec(BaseModel):
     @property
     def workdir(self) -> str:
         return REPO_DIR if self.package_dir == "." else f"{REPO_DIR}/{self.package_dir}"
+
+
+def patch_paths(patch: str) -> list[str]:
+    """Every path a git patch touches, old and new names of a rename included.
+
+    From ``git apply --numstat -z``, which gives a renamed file's new name (the one ``--exclude``
+    matches) and handles spaces and quoted names; ``rename from`` lines add the old names. A patch git
+    can't parse falls back to its ``diff --git`` headers (and won't apply in grading anyway).
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        numstat = subprocess.run(
+            ["git", "apply", "--numstat", "-z", "-"], input=patch, capture_output=True, text=True, cwd=tmp
+        )
+    paths = [entry.split("\t", 2)[2] for entry in numstat.stdout.split("\0") if entry.count("\t") >= 2]
+    if numstat.returncode != 0:  # not a patch git can parse: read the headers instead
+        paths = re.findall(r"^diff --git a/\S+ b/(\S+)$", patch, flags=re.MULTILINE)
+    return sorted({*paths, *re.findall(r"^rename from (.+)$", patch, flags=re.MULTILINE)})
 
 
 def ensure_clone(repo: str, clones: Path) -> Path:
@@ -355,7 +375,9 @@ def check_environment(
     runtime.build(agent, spec.agent_tag)
     exits = []
     for tag in (spec.base_tag, spec.agent_tag):
-        result = runtime.run(tag, spec.test_command, timeout=timeout)
+        # The grading image runs as the user grading uses, so permission problems show up here first.
+        user = RUNNER_USER if tag == spec.base_tag else None
+        result = runtime.run(tag, spec.test_command, timeout=timeout, user=user)
         (out / f"{tag.rsplit('-', 1)[-1]}-tests.log").write_text(result.stdout + result.stderr)
         exits.append(result.returncode)
     return EnvironmentCheck(repo=record.repo, pr=record.number, start_sha=sha, base_exit=exits[0], agent_exit=exits[1])

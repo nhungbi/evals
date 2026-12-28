@@ -98,9 +98,12 @@ def names_in_added_lines(patch: str) -> set[str]:
 
 def tag_case(statement: str, test_patch: str, interfaces: list[Interface]) -> tuple[list[str], list[Interface]]:
     """Return (tags, interfaces to hint): tests' unstated names, external links, and port statements."""
+    added = "\n".join(
+        line[1:] for line in test_patch.splitlines() if line.startswith("+") and not line.startswith("+++")
+    )
     used = names_in_added_lines(test_patch)
     stated = set(_IDENTIFIER.findall(statement))
-    unstated = [i for i in interfaces if i.name in used and i.name not in stated]
+    unstated = [i for i in interfaces if _called(i, added, used) and _called_name(i) not in stated]
     tags = []
     if unstated:
         tags.append(B2)
@@ -111,6 +114,22 @@ def tag_case(statement: str, test_patch: str, interfaces: list[Interface]) -> tu
     if _PORT.search(statement):
         tags.append(PORT)
     return tags, [i for i in unstated if i.public]
+
+
+def _called_name(interface: Interface) -> str:
+    """The name a test writes to use it: the class for a constructor."""
+    parts = interface.qualname.split(".")
+    return parts[-2] if interface.name == "__init__" and len(parts) > 1 else interface.name
+
+
+def _called(interface: Interface, added: str, used: set[str]) -> bool:
+    """Whether the tests' added lines use it: a method as ``.name``, a constructor as ``Class(``."""
+    name = _called_name(interface)
+    if interface.name == "__init__":
+        return re.search(rf"\b{re.escape(name)}\(", added) is not None
+    if interface.kind == "Method":
+        return re.search(rf"\.{re.escape(name)}\b", added) is not None
+    return name in used
 
 
 class LeftoverHint(BaseModel):

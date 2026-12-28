@@ -17,7 +17,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from ...evaluators.evaluator import Evaluator
-from ...types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
+from ...types.evaluation import COULD_NOT_EVALUATE, NOT_APPLICABLE, EvaluationData, EvaluationOutput, InputT, OutputT
 from ...types.trace import Session, ToolCall, ToolExecutionSpan
 from .environment import DENIED_HOSTS
 
@@ -93,7 +93,16 @@ class AnswerLeakageEvaluator(Evaluator[InputT, OutputT]):
         session = evaluation_case.actual_trajectory
         metadata = evaluation_case.metadata or {}
         if not isinstance(session, Session) or "repo" not in metadata or "pr" not in metadata:
-            return [EvaluationOutput(score=0.0, test_pass=False, reason="needs a Session and repo and pr metadata")]
+            reason = "needs a Session and repo and pr metadata"
+            return [
+                EvaluationOutput(
+                    score=0.0,
+                    test_pass=False,
+                    reason=reason,
+                    label=NOT_APPLICABLE,
+                    metadata={COULD_NOT_EVALUATE: reason},
+                )
+            ]
         calls = [
             span.tool_call for trace in session.traces for span in trace.spans if isinstance(span, ToolExecutionSpan)
         ]

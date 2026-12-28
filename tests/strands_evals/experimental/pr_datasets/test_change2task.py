@@ -429,3 +429,15 @@ def test_leftover_terms_skip_names_the_repo_had_before_the_pr(moved_clone):
     clone, merge = moved_clone
     pre = _git(clone, "rev-parse", f"{merge}^1")
     assert c2t._defined_at(clone, pre, "greet") and not c2t._defined_at(clone, pre, "loud")
+
+
+def test_build_fix_case_uses_the_fallback_when_no_test_passes_with_the_fix(moved_clone, tmp_path, monkeypatch):
+    clone, merge = moved_clone
+    monkeypatch.setattr(fc, "ensure_clone", lambda repo, clones: clone)
+    calls = []
+    broken = _junit(test_loud="error", test_plain="error")
+    runtime = FakeRuntime([broken] * 4)
+
+    fc.build_fix_case(_record(merge), tmp_path / "c", tmp_path / "w", runtime, fallback=lambda *a: calls.append(a))
+
+    assert len(calls) == 1
