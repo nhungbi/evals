@@ -352,6 +352,8 @@ Not done yet:
 - **Live memorization checks:** need Bedrock credentials, the model under test and a judge model.
 - **Filled reports:** need graded runs, so an agent harness and the judges first.
 
+**Dashboard:** `dashboard --store DIR --out FILE.html [--labels DIR] [--fix-cases DIR] [--review-cases DIR] [--address-cases DIR] [--cutoff DATE]` writes one self-contained HTML page: a funnel of how many PRs pass each step, filters (repo, author type, split, step status, search), and one row per PR with its tags and a status dot per step (mined and tagged, fix pre-check from the file list, fix case, review rounds, review cases, address-review cases, split). Clicking a row shows each step's details and every comment in each review round with its author type, kind, labels and why it was dropped. Steps with no output show as not run. PR and comment text goes into the page as JSON and is shown with `textContent`, and the page's CSP allows no network access.
+
 ## 6. Open questions for the build
 
 1. **Where the code lives.** A new subpackage in `strands_evals` (for example under `experimental/`), or a separate package or repo that depends on `strands_evals`. The pipeline needs Docker and GitHub access, which the core library doesn't.

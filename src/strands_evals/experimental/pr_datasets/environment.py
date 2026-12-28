@@ -142,11 +142,28 @@ def patch_paths(patch: str) -> list[str]:
     return sorted({*paths, *re.findall(r"^rename from (.+)$", patch, flags=re.MULTILINE)})
 
 
+_FETCHED: set[Path] = set()
+"""Clones fetched by this process."""
+
+
 def ensure_clone(repo: str, clones: Path) -> Path:
-    """Clone ``repo`` without blobs into ``clones`` once, or fetch new commits into an existing clone."""
+    """Clone ``repo`` without blobs into ``clones`` once, or fetch new commits into an existing clone.
+
+    An existing clone is fetched once per process. A failed fetch only warns: the clone still has every
+    commit it had, and ``ensure_commit`` fetches a missing one by name.
+    """
     path = clones / repo.replace("/", "__")
     if path.exists():
-        _git(path, "fetch", "--quiet", "origin")
+        if path.resolve() not in _FETCHED:
+            fetched = subprocess.run(
+                ["git", "-C", str(path), "fetch", "--quiet", "origin"], capture_output=True, text=True
+            )
+            if fetched.returncode != 0:
+                logger.warning(
+                    "clone=<%s>, error=<%s> | fetch failed; using the clone as it is", path, fetched.stderr.strip()
+                )
+            else:
+                _FETCHED.add(path.resolve())
     else:
         clones.mkdir(parents=True, exist_ok=True)
         subprocess.run(

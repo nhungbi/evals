@@ -11,6 +11,7 @@ from typing import Literal
 from ..._async import run_async
 from .address_review import AddressCase, Requirement, build_address_cases, derive_checklist, push_back_cases
 from .change2task import build_change2task_case, modern_base
+from .dashboard import build_dashboard
 from .environment import ContainerRuntime, check_environment, ensure_clone
 from .fix_cases import (
     Fallback,
@@ -133,6 +134,16 @@ def main(argv: list[str] | None = None) -> int:
     address.add_argument(
         "--runtime", help="docker-compatible CLI; with it, the linked commits' tests are validated as resolution tests"
     )
+    dash = commands.add_parser(
+        "dashboard", help="write one HTML page showing each mined PR, its tags and how far it got through each step"
+    )
+    dash.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
+    dash.add_argument("--out", type=Path, required=True, help="HTML file to write; open it in a browser")
+    dash.add_argument("--labels", type=Path, help="directory `review-labels` wrote")
+    dash.add_argument("--fix-cases", type=Path, help="directory `fix-cases` wrote")
+    dash.add_argument("--review-cases", type=Path, help="directory `review-cases` wrote")
+    dash.add_argument("--address-cases", type=Path, help="directory `address-cases` wrote")
+    dash.add_argument("--cutoff", type=parse_cutoff, help="training cutoff for the split column, e.g. 2026-06-30")
     split = commands.add_parser(
         "split", help="assign each mined PR to the held-out test set or training, keeping related PRs together"
     )
@@ -166,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
         "review-cases": _review_cases,
         "address-cases": _address_cases,
         "split": _split,
+        "dashboard": _dashboard,
         "judge-check": _judge_check,
     }
     return commands_by_name[args.command](args)
@@ -344,6 +356,17 @@ def _checklist(call: StructuredCall, case: AddressCase, tree: Path) -> list[Requ
 
 def _derive(call: StructuredCall, case: ReviewCase, tree: Path) -> list[Issue]:
     return run_async(lambda: derive_issues(call, case, tree))
+
+
+def _dashboard(args: argparse.Namespace) -> int:
+    count = build_dashboard(
+        args.store, args.out, args.labels, args.fix_cases, args.review_cases, args.address_cases, args.cutoff
+    )
+    if not count:
+        sys.stderr.write(f"no records in {args.store}; run `mine` first\n")
+        return 1
+    sys.stdout.write(f"wrote {count} PRs to {args.out.resolve()}\n")
+    return 0
 
 
 def _split(args: argparse.Namespace) -> int:

@@ -197,3 +197,20 @@ def test_run_resolves_mounts_and_removes_a_timed_out_container(tmp_path, monkeyp
     assert f"{(tmp_path / 'work' / 'task').resolve()}:/task:ro" in run_args
     name = run_args[run_args.index("--name") + 1]
     assert rm_args == ["docker", "rm", "-f", name]
+
+
+def test_ensure_clone_fetches_once_and_survives_a_failed_fetch(tmp_path, monkeypatch):
+    (tmp_path / "o__r").mkdir()
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        return env.subprocess.CompletedProcess(args, 128 if len(calls) == 1 else 0, "", "network down")
+
+    monkeypatch.setattr(env.subprocess, "run", fake_run)
+    monkeypatch.setattr(env, "_FETCHED", set())
+
+    for _ in range(3):
+        assert env.ensure_clone("o/r", tmp_path) == tmp_path / "o__r"
+
+    assert len(calls) == 2, "the failed fetch is retried once, then the clone counts as fetched"
