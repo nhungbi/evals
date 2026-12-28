@@ -53,6 +53,9 @@ def _env_check(args: argparse.Namespace) -> int:
     records = sorted(
         (r for r in load_records(args.store) if r.repo == args.repo), key=lambda r: r.merged_at, reverse=True
     )[: args.limit]
+    if not records:
+        sys.stderr.write(f"no records for {args.repo} in {args.store}; run `mine` first\n")
+        return 1
     runtime = ContainerRuntime(args.runtime)
     ran = 0
     for record in records:
