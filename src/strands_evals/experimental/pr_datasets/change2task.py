@@ -48,7 +48,16 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .environment import ContainerRuntime, ensure_clone, ensure_commit, export_tree, freeze, pre_merge_sha, spec_for
+from .environment import (
+    PACKAGE_DIRS,
+    ContainerRuntime,
+    ensure_clone,
+    ensure_commit,
+    export_tree,
+    freeze,
+    pre_merge_sha,
+    spec_for,
+)
 from .fix_cases import (
     Construction,
     FixCase,
@@ -60,10 +69,10 @@ from .fix_cases import (
 )
 from .quality import (
     LEFTOVER_HINT,
-    changed_interfaces,
     find_leftover_hints,
     leftover_terms,
     tag_case,
+    tree_interfaces,
 )
 from .records import PullRequestRecord
 
@@ -193,6 +202,10 @@ def parse_patch(text: str) -> list[FilePatch]:
             files.append(current)
         elif current is not None and line.startswith("rename from "):
             current.is_rename = True
+        elif current is not None and line.startswith("new file mode"):
+            current.source = "/dev/null"
+        elif current is not None and line.startswith("deleted file mode"):
+            current.target = "/dev/null"
         elif current is not None and line.startswith("--- "):
             current.source = line[4:].rstrip("\r\n").split("\t")[0]
         elif current is not None and line.startswith("+++ "):
@@ -567,6 +580,8 @@ class _Inputs:
     source_profile: ChangeProfile
     source_targets: int | None
     allowed: list[str]
+    history_tests: str
+    pre: str
 
 
 def build_change2task_case(
@@ -601,7 +616,16 @@ def build_change2task_case(
     if not modern_tree.exists():
         export_tree(clone, modern, modern_tree)
     package_dir = spec_for(clone, record.repo, modern, modern_tree).package_dir
-    source_patch, history_tests, changed_tests = split_diff(clone, pre, record.merge_commit_sha, package_dir)
+    old_dir = package_dir_at(clone, pre)
+    if old_dir not in (package_dir, "."):
+        return _skip(
+            record, f"the package moved from {old_dir}/ to {package_dir}/; only a move from the root is mapped"
+        )
+    source_patch, history_tests, changed_tests = split_diff(clone, pre, record.merge_commit_sha, old_dir)
+    if old_dir != package_dir:
+        # The repo became a monorepo after the PR (harness-sdk's strands-py/): map root paths into the package.
+        source_patch, history_tests = _relocate(source_patch, package_dir), _relocate(history_tests, package_dir)
+        changed_tests = [f"{package_dir}/{p}" for p in changed_tests]
     if not source_patch or not history_tests:
         return _skip(record, "needs both a source change and a test change")
     test_files = [p for p in changed_tests if is_test_module(p) and (modern_tree / p).is_file()]
@@ -618,6 +642,8 @@ def build_change2task_case(
         source_profile=patch_profile(source_patch),
         source_targets=_tests_touched(history_tests) or None,
         allowed=["**"] if package_dir == "." else [f"{package_dir}/*"],
+        history_tests=history_tests,
+        pre=pre,
     )
 
     def reconstruction(attempt: int, feedback: list[str]) -> Callable[[Path], str | None]:
@@ -664,7 +690,7 @@ def build_change2task_case(
             )
             feedback.append(f"{label}: {result}")
             continue
-        return _finish(inputs, result, statement, statement_source, pre, source_patch)
+        return _finish(inputs, result, statement, statement_source)
     return _skip(record, f"no Change2Task level gave an accepted task state: {feedback}")
 
 
@@ -802,17 +828,23 @@ def _finish(
     case: FixCase,
     statement: str,
     statement_source: Literal["issue", "generated"],
-    pre: str,
-    source_patch: str,
 ) -> FixCase:
-    """Add the statement, tags, leftover hints and frozen-image record."""
+    """Add the statement, tags, leftover hints and frozen-image record.
+
+    Interfaces are compared between the task state and the modern base, so hints show today's names and
+    signatures. Tags read the PR's own test change. Leftover terms leave out names the repo already had
+    before the PR, which would match everywhere.
+    """
     record = inputs.record
-    assert record.merge_commit_sha is not None
-    source_paths = re.findall(r"^diff --git a/(\S+) b/", source_patch, flags=re.MULTILINE)
-    interfaces = changed_interfaces(inputs.clone, pre, record.merge_commit_sha, source_paths)
-    tags, hinted = tag_case(statement, case.test_patch, interfaces)
-    added = changed_interfaces(inputs.clone, pre, record.merge_commit_sha, source_paths, new_only=True)
     tree = inputs.out / case.construction / "base" / "repo"
+    paths = [f.path for f in parse_patch(case.source_patch)]
+    interfaces = tree_interfaces(tree, inputs.modern_tree, paths)
+    tags, hinted = tag_case(statement, inputs.history_tests, interfaces)
+    added = [
+        i
+        for i in tree_interfaces(tree, inputs.modern_tree, paths, new_only=True)
+        if not _defined_at(inputs.clone, inputs.pre, i.name)
+    ]
     hints = find_leftover_hints(tree, leftover_terms(added, record.number))
     if hints:
         tags.append(LEFTOVER_HINT)
@@ -823,6 +855,31 @@ def _finish(
     case.hinted_interfaces = hinted
     case.leftover_hints = hints
     return case
+
+
+def package_dir_at(clone: Path, sha: str) -> str:
+    """The first of ``PACKAGE_DIRS`` with a pyproject.toml at ``sha``."""
+    for candidate in PACKAGE_DIRS:
+        path = "pyproject.toml" if candidate == "." else f"{candidate}/pyproject.toml"
+        if (
+            subprocess.run(["git", "-C", str(clone), "cat-file", "-e", f"{sha}:{path}"], capture_output=True).returncode
+            == 0
+        ):
+            return candidate
+    return "."
+
+
+def _relocate(patch: str, prefix: str) -> str:
+    """Put every path in a git patch under ``prefix/``."""
+    patch = re.sub(r"^diff --git a/(.+) b/(.+)$", rf"diff --git a/{prefix}/\1 b/{prefix}/\2", patch, flags=re.MULTILINE)
+    patch = re.sub(r"^(--- a/|\+\+\+ b/)", rf"\g<1>{prefix}/", patch, flags=re.MULTILINE)
+    return re.sub(r"^((?:rename|copy) (?:from|to) )", rf"\g<1>{prefix}/", patch, flags=re.MULTILINE)
+
+
+def _defined_at(clone: Path, sha: str, name: str) -> bool:
+    """``name`` appears as a word anywhere in the repo at ``sha``."""
+    found = subprocess.run(["git", "-C", str(clone), "grep", "-q", "-w", "-F", "-e", name, sha], capture_output=True)
+    return found.returncode == 0
 
 
 def _tests_touched(test_patch: str) -> int:

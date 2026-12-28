@@ -365,3 +365,67 @@ def test_build_fix_case_uses_the_fallback_when_tests_do_not_run(moved_clone, tmp
     runtime = FakeRuntime([None] * 4)
     assert fc.build_fix_case(_record(merge), tmp_path / "c", tmp_path / "w", runtime, fallback=fallback) is None
     assert calls == [(5, "Loud\n\nAdd loud", "issue")]
+
+
+def test_new_or_deleted_files_without_hunks_put_a_pr_outside_l2():
+    edit = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n"
+    new_empty = "diff --git a/pkg/__init__.py b/pkg/__init__.py\nnew file mode 100644\nindex 0000000..e69de29\n"
+    deleted_empty = "diff --git a/old.py b/old.py\ndeleted file mode 100644\nindex e69de29..0000000\n"
+    new_binary = (
+        "diff --git a/i.png b/i.png\nnew file mode 100644\nindex 0000000..1\n"
+        "Binary files /dev/null and b/i.png differ\n"
+    )
+    for extra in (new_empty, deleted_empty, new_binary):
+        assert c2t.eligible_groups(edit + extra)[1] == "pure file additions/deletions are outside Level 2"
+
+
+def test_relocate_and_package_dir_at(moved_clone):
+    clone, merge = moved_clone
+    assert c2t.package_dir_at(clone, merge) == "."
+    patch = (
+        "diff --git a/src/a.py b/src/b.py\nrename from src/a.py\nrename to src/b.py\n--- a/src/a.py\n+++ b/src/b.py\n"
+    )
+    assert c2t._relocate(patch, "strands-py") == (
+        "diff --git a/strands-py/src/a.py b/strands-py/src/b.py\nrename from strands-py/src/a.py\n"
+        "rename to strands-py/src/b.py\n--- a/strands-py/src/a.py\n+++ b/strands-py/src/b.py\n"
+    )
+
+
+def test_a_pr_from_before_the_package_moved_maps_into_the_package(moved_clone, tmp_path, monkeypatch):
+    """After the PR, main moves the whole package into strands-py/, as harness-sdk did."""
+    clone, merge = moved_clone
+    (clone / "strands-py").mkdir()
+    for name in ("src", "tests", "pyproject.toml"):
+        _git(clone, "mv", name, f"strands-py/{name}")
+    _git(clone, "commit", "-q", "-m", "monorepo")
+    monkeypatch.setattr(c2t, "ensure_clone", lambda repo, clones: clone)
+    task, healthy = _junit(test_loud="failed", test_plain="passed"), _junit(test_loud="passed", test_plain="passed")
+    runtime = FakeRuntime([task, task, healthy, healthy, healthy, healthy])
+
+    case = c2t.build_change2task_case(
+        _record(merge),
+        "Loud",
+        "issue",
+        tmp_path / "c",
+        tmp_path / "w",
+        runtime,
+        modern_sha=_git(clone, "rev-parse", "HEAD"),
+    )
+
+    assert case is not None and case.construction == "code-mapping"
+    assert case.test_files == ["strands-py/tests/test_a.py"] and "strands-py/src/a.py" in case.source_patch
+
+
+def test_hints_come_from_the_modern_tree(tmp_path):
+    before, after = tmp_path / "c", tmp_path / "h"
+    for tree, sig in ((before, "name"), (after, "name, loud=False")):
+        (tree / "src").mkdir(parents=True)
+        (tree / "src" / "a.py").write_text(f"class Greeter:\n    def greet({sig}):\n        pass\n")
+    (found,) = c2t.tree_interfaces(before, after, ["src/a.py"])
+    assert (found.qualname, found.signature) == ("Greeter.greet", "greet(name, loud=False)")
+
+
+def test_leftover_terms_skip_names_the_repo_had_before_the_pr(moved_clone):
+    clone, merge = moved_clone
+    pre = _git(clone, "rev-parse", f"{merge}^1")
+    assert c2t._defined_at(clone, pre, "greet") and not c2t._defined_at(clone, pre, "loud")

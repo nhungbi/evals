@@ -16,6 +16,7 @@ B1 (unrelated regression tests fail a correct fix) needs agent runs, so it is no
 import ast
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -62,12 +63,27 @@ def changed_interfaces(
 
     With ``new_only``, only definitions that don't exist at ``start_sha``.
     """
+    return _changed(lambda p: _show(clone, start_sha, p), lambda p: _show(clone, end_sha, p), paths, new_only)
+
+
+def tree_interfaces(before: Path, after: Path, paths: list[str], new_only: bool = False) -> list[Interface]:
+    """``changed_interfaces`` between two checked-out trees, e.g. a Change2Task task state and its modern base."""
+
+    def read(tree: Path) -> Callable[[str], str | None]:
+        return lambda p: (tree / p).read_text() if (tree / p).is_file() else None
+
+    return _changed(read(before), read(after), paths, new_only)
+
+
+def _changed(
+    read_before: Callable[[str], str | None], read_after: Callable[[str], str | None], paths: list[str], new_only: bool
+) -> list[Interface]:
     found = []
     for path in paths:
         if not path.endswith(".py"):
             continue
-        before = _definitions(_show(clone, start_sha, path))
-        after = _definitions(_show(clone, end_sha, path))
+        before = _definitions(read_before(path))
+        after = _definitions(read_after(path))
         for qualname, (kind, signature) in after.items():
             if qualname in before and (new_only or before[qualname][1] == signature):
                 continue
