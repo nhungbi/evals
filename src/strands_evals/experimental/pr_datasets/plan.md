@@ -1,0 +1,205 @@
+# Plan: PR-derived datasets for Strandly
+
+Build a pipeline that turns merged strands PRs into three datasets for Strandly, each with its own grader. The decisions behind every step are in the Chorus doc [Dataset Generation/Labeling Ideas](https://chorus.aws.dev/doc/VwuqjJlB6RD6/Dataset-GenerationLabeling-Ideas) (Decisions section). Row numbers below point to its Reading table.
+
+**Data source:** public `strands-agents` repos on GitHub only. No private or staging repos.
+
+**Pilot scope:** two repos:
+- `strands-agents/sdk-python`, the `strands-py` package only. It's a monorepo, so PRs that touch only other packages (`strands-ts`, `strands-rs`, `harness-*`, `site`) are skipped for now.
+- `strands-agents/evals`. Its `pyproject.toml` has version ranges and no Python lock file, and it depends on `strands-agents>=1.67.0`, so date pinning also has to pin the SDK version it installs.
+
+Other public repos come after the pilot works end to end.
+
+## 1. The three task types
+
+| Type | Agent starts at | Agent gets | Graded by |
+| --- | --- | --- | --- |
+| 1. Fix from issue | PR's pre-merge commit | Issue text, or a generated statement if no issue | Hidden fail-to-pass and pass-to-pass tests |
+| 2. Review a snapshot | Head commit of a review round | The diff and PR as the reviewer saw it | Issue-matching judge against kept reviewer comments |
+| 3. Address review comments | Head commit of a review round | The round's kept reviewer comments | Requirement judge (RRSJ), plus the resolution commit's tests when it has any |
+
+Types 2 and 3 use the same review rounds and the same screened comments.
+
+## 2. Architecture
+
+```mermaid
+flowchart TD
+    GH[(GitHub: merged PRs,<br/>issues, reviews, commits)] --> M[PR miner]
+    M --> T[Tagger<br/>author type, author_association,<br/>merge date, related PRs]
+    T --> S[Splitter<br/>date split, Strandly PRs to training,<br/>related PRs on one side]
+
+    S --> F1[Fix-case builder]
+    S --> R[Review-round extractor]
+
+    R --> CS[Comment screener<br/>actionable, skip list, bots tagged]
+    CS --> CL[Linker<br/>was it acted on?]
+    CL --> CC[Criterion labeler<br/>FineCR's 14 criteria]
+    CC --> CP[Compliance check<br/>Strandly comments only]
+
+    CP --> R2[Review-case builder<br/>type 2]
+    CP --> R3[Address-review builder<br/>type 3, plus push-back cases]
+
+    F1 --> EB[Environment builder]
+    R2 --> EB
+    R3 --> EB
+
+    EB --> D1[(Dataset 1:<br/>fix cases)]
+    EB --> D2[(Dataset 2:<br/>review cases)]
+    EB --> D3[(Dataset 3:<br/>address-review cases)]
+```
+
+### Fix-case builder (type 1)
+
+```mermaid
+flowchart TD
+    PR[Merged PR] --> SPLIT[Split diff:<br/>source patch / test patch]
+    SPLIT --> BUILD{Builds at<br/>pre-merge commit<br/>with date-pinned deps?}
+    BUILD -- yes --> PM[Pre-merge-commit task]
+    BUILD -- no --> C2T[Change2Task fallback:<br/>undo PR on a current build<br/>L1 reverse, L2 map, L3 agent]
+    C2T --> LH[Leftover-hint check]
+    PM --> VAL[Validate tests:<br/>fail-to-pass, pass-to-pass,<br/>3 reruns]
+    LH --> VAL
+    VAL --> STMT{Linked issue?}
+    STMT -- yes --> ISSUE[Use issue text]
+    STMT -- no --> GEN[Generate statement<br/>training set only]
+    GEN --> LEAK[Statement leak check]
+    ISSUE --> JUDGE[3 LLM judges:<br/>issue clarity, test scope]
+    LEAK --> JUDGE
+    JUDGE --> TAG[Tag B1 / B2 / B3,<br/>add interface hints for public API]
+    TAG --> CASE[(Fix case)]
+```
+
+### Agent environment vs grading environment
+
+```mermaid
+sequenceDiagram
+    participant B as Builder
+    participant A as Agent container
+    participant G as Grading container
+    B->>A: Repo at start commit, rebuilt as one fresh commit
+    B->>A: Hidden tests and fixtures removed, git hooks off
+    B->>A: Metadata allowlist only, hashed case ID
+    Note over A: Code-host denylist on,<br/>everything else open
+    A->>A: Agent works, trajectory recorded
+    A->>G: Agent's code patch only
+    B->>G: Fresh container, real start commit
+    G->>G: Drop edits to hidden test files, reset test config
+    G->>G: Run hidden tests as unprivileged user, mutant check
+    Note over G: Denylist still on
+    G-->>B: Pass/fail (test set) or partial credit (training)
+    A-->>B: Trajectory to answer-leakage evaluator (#761)
+```
+
+## 3. Components
+
+Before building each one, check whether `strands_evals` already has a piece that does the job (Case, Experiment, Evaluator, deterministic evaluators, generators, the optimizer). The "Reuse" column lists what to look at first.
+
+| # | Component | Does | Decision source | Reuse |
+| --- | --- | --- | --- | --- |
+| 1 | PR miner | Fetch merged PRs with commits, linked issues, reviews, inline and general comments, timeline | Rows 9, 10, 20 | Repo2RLEnv PR listing (row 9) |
+| 2 | Tagger | Author type (human, Strandly on either account, other bot), `author_association`, merge date, related PRs | Decisions: bot comments, community vs internal | — |
+| 3 | Splitter | Test set = PRs merged after the model's training cutoff, no Strandly-written PRs, related PRs kept together | Decisions: train/test split, Strandly PRs | — |
+| 4 | Environment builder | Date-pinned Python deps, repo lock files for Rust and JS, one fresh commit, hidden files removed, hooks off, metadata allowlist, code-host denylist | Rows 16, 19 | AgentCompass `_isolate_agent_repository` and `network_policy.py` (row 16) |
+| 5 | Change2Task fallback | Undo the PR on a current build (L1, L2, L3) and run the three-state check; frozen images with recorded versions | Row 17 | Change2Task code, if released |
+| 6 | Fix-case builder | Split diff, validate fail-to-pass and pass-to-pass with 3 reruns, statement, judges, B tags, interface hints | Rows 9, 16, 18 | Repo2RLEnv `pr_runtime` (row 9) |
+| 7 | Statement generator | Problem statement for PRs with no linked issue; training set only | Row 18 | SWE-rebench V2 prompt (Appendix A.3.4) |
+| 8 | Fix-case judges | 3 judges with the SWE-bench rubric (issue clarity, test scope), shown issue, patch and test patch; unanimous for the test set | Rows 4, 18 | `strands_evals` judge evaluators |
+| 9 | Fix grader | Fresh container, agent code only, unprivileged run, mutant check; pass/fail or partial credit | Rows 9, 16 | Repo2RLEnv grader (row 9) |
+| 10 | Review-round extractor | Split PR history into rounds; skip rounds with diffs over 1,000 lines | Row 20 | — |
+| 11 | Comment screener | Keep actionable comments, inline and general; Martian's skip list | Rows 12, 20 | — |
+| 12 | Linker | Find the later commit that makes the requested change; evidence from the diff only | Row 20 | — |
+| 13 | Criterion labeler | One of FineCR's 14 criteria per comment; flag defects for the LangChain-style score | Rows 13, 20 | — |
+| 14 | Compliance check | For acted-on Strandly comments: fix effort, acted-on rate by severity, later reverts | Row 12 | — |
+| 15 | Issue-matching judge | Two-stage: reviewer comments to issues, then raised or not, 3 orders, 2 of 3 | Row 20 | `strands_evals` evaluators |
+| 16 | Right-or-wrong judge | Repo and diff access, reads the patch first; used for judge-checked precision and reference growth | Row 21 | `_judge_tools.py` |
+| 17 | Judge test set | Adversarial copies of kept comments (negation, symbol swap, moved location) plus CRJudgeBench's public test set | Row 21 | — |
+| 18 | Requirement judge (RRSJ) | Comments to yes/no requirements, checked on the developer's patch first, destructive-change flag, 3 runs | Row 20 | — |
+| 19 | Push-back cases | Wrong comments for type 3; pass if no code change and a reply explains why | Kiro's idea | — |
+| 20 | Answer-leakage evaluator | Audit trajectories for answer lookups | [evals#761](https://github.com/strands-agents/evals/issues/761) | Evaluator base class |
+| 21 | Reports | Fix: pass rate by tag and author. Review: recall plus strict and judge-checked precision, all-actionable and defects-only, by criterion. Address-review: solved rate. Online: acted-on rate | Decisions: scoring | `Experiment` reports |
+
+## 4. Case shapes
+
+All three types use `strands_evals.Case`. Hidden material stays out of `input`.
+
+| Field | Type 1: fix | Type 2: review | Type 3: address review |
+| --- | --- | --- | --- |
+| `input` | Statement, interface hint if any | PR title and description, diff at the round's head | PR title and description, kept comments (file, lines, diff hunk, text, earlier thread replies) |
+| `expected_output` | — (graded by tests) | Kept reviewer issues | Requirement list |
+| `metadata` (visible to graders only) | Repo, start commit, image ID, test patch, fail-to-pass, pass-to-pass, B tags, author, merge date, split | Repo, head commit, comment authors and association, criteria, defect flags, split | Repo, head commit, resolution patch, resolution tests, push-back flag, split |
+
+The agent's environment gets only the metadata allowlist (row 16), never the full `metadata`.
+
+## 5. Build steps
+
+Each phase ends with something that runs on a few real PRs from both pilot repos.
+
+**Phase 0: Set up**
+1. Create a branch in `nhungbi/evals`.
+2. Decide where the code lives (see open question 1) and add an empty package with this plan.
+3. Check a container runtime is available where the pipeline will run (see open question 2).
+
+**Phase 1: Mine and tag**
+1. PR miner for `strands-agents/sdk-python` and `strands-agents/evals`, saved as JSON per PR. For sdk-python, keep only PRs that touch `strands-py/`.
+2. Tagger: author type, `author_association`, merge date, related PRs.
+3. Done when: 50 recent merged PRs from each repo are saved with tags, and Strandly's `github-actions[bot]` reviews are told apart from other Actions messages.
+
+**Phase 2: Environments**
+1. Date-pinned dependency resolver for `strands-py` and `evals`, including the `strands-agents` version `evals` installs.
+2. Agent-environment builder: one fresh commit, hidden files removed, hooks off, metadata allowlist, denylist.
+3. Grading-environment builder: fresh container at the real start commit.
+4. Done when: 10 pre-merge commits from each repo build and their existing tests run in both containers.
+
+**Phase 3: Fix cases, minimum version**
+1. Split diff, validate fail-to-pass and pass-to-pass with 3 reruns.
+2. Use linked-issue PRs only at first.
+3. Fix grader with pass/fail and partial credit.
+4. Done when: the reference fix scores 1.0 and a do-nothing agent scores 0 on every case (Repo2RLEnv's check, row 9), and one Strandly run is graded.
+
+**Phase 4: Fix-case quality**
+1. Three fix-case judges, measured against SWE-bench Verified's 1,699 human labels.
+2. B1, B2, B3 tags and interface hints for public API.
+3. Statement generator plus leak check for PRs with no linked issue.
+4. Answer-leakage evaluator (#761) on agent trajectories.
+
+**Phase 5: Change2Task fallback**
+1. L1 patch reversal on a current build, then the three-state check.
+2. L2 mapping, then L3 agent reconstruction.
+3. Leftover-hint check.
+4. Frozen images with recorded versions.
+
+**Phase 6: Review comments**
+1. Review-round extractor.
+2. Screener with the skip list, linker, criterion labeler.
+3. Compliance check for Strandly comments.
+4. Done when: the comments kept for 20 PRs look right on a manual skim.
+
+**Phase 7: Review cases (type 2)**
+1. Review-case builder.
+2. Issue-matching judge.
+3. Right-or-wrong judge plus the judge test set (adversarial copies, CRJudgeBench).
+4. Recall, strict and judge-checked precision; reference growth with leave-producer-out scoring.
+
+**Phase 8: Address-review cases (type 3)**
+1. Address-review builder.
+2. RRSJ, plus resolution tests where they exist.
+3. Push-back cases.
+
+**Phase 9: Split and report**
+1. Date split, Strandly PRs to training, related PRs together, memorization check.
+2. Reports per section 3, row 21.
+
+## 6. Open questions for the build
+
+1. **Where the code lives.** A new subpackage in `strands_evals` (for example under `experimental/`), or a separate package or repo that depends on `strands_evals`. The pipeline needs Docker and GitHub access, which the core library doesn't.
+2. **Where containers run.** Building and grading need Docker or Finch. The Kiro Crew sandbox has no container runtime, so builds may need to run on your machine or in CI.
+3. **Judge models.** Which three models for the fix-case judges, and which model for the review judges. They must not be the model Strandly runs on.
+4. **Where datasets are stored.** Local JSON, S3, or a Hugging Face dataset (private while it holds held-out cases).
+5. **Change2Task code.** Whether its code is released yet. If not, L1 and L2 are simple to build; L3 needs an agent setup.
+
+## 7. Risks
+
+- The held-out test set grows slowly, because Strandly wrote most recent PRs and those go to training.
+- Judges lean toward calling things valid (row 21), so judge-checked precision and reference growth depend on the judge tests in Phase 7.
+- The code-host denylist can miss mirrors, proxies and direct IP access (row 16); the answer-leakage evaluator is the backstop.
+- Old commits may still fail to build after date pinning; Change2Task is the fallback, at a higher cost per case.
