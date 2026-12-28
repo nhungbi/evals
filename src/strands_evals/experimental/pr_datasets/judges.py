@@ -1,83 +1,133 @@
-"""LLM judges that screen fix cases for issue clarity and test scope.
+"""Judges that screen fix cases for issue clarity and test scope, as ``strands.decisions`` questions.
 
-Each judge sees the problem statement, the source patch and the test patch (SWE-rebench V2's
-"Verified-E" setup, which had the highest precision) and scores two questions on SWE-bench
-Verified's 0-3 scales. A case passes a judge when both scores are 0 or 1. The held-out test set
-needs every judge to pass the case; training cases need a majority.
+Each judge is a ``DecisionModel``: an ``LLMDecisionModel`` over any Strands model (``llm_judge``),
+or a System One backend such as ``DecisionsAPIDecisionModel`` or ``SageMakerDecisionModel``, which
+also reports per-answer probabilities. Each judge sees the problem statement, the source patch and
+the test patch (SWE-rebench V2's "Verified-E" setup, which had the highest precision) and answers
+two questions on SWE-bench Verified's 0-3 scales. A case passes a judge when both answers are 0
+or 1. An ``Uncertain`` answer fails it. The held-out test set needs every judge to pass the case;
+training cases need a majority.
 
 ``calibrate`` measures a judge setup against SWE-bench Verified's human labels
 (``ensembled_annotations_public.csv`` from OpenAI's annotation release), as SWE-rebench V2 did.
 """
 
+import asyncio
 import csv
 import logging
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import cast
 
-from pydantic import BaseModel, Field
-from strands import Agent
-from strands.models.model import Model
+from pydantic import BaseModel
+from strands.decisions import DecisionModel, DecisionResult, LLMDecisionModel, Question, Uncertain
+from strands.models.bedrock import BedrockModel
+
+from ..._async import run_async
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = """\
+TASK_CONTEXT = """\
 You review a software engineering task built from a merged pull request. A coding agent will get
 only the problem statement and the repository before the change. Hidden tests from the pull
 request decide whether its fix is correct. You also see the reference fix and the hidden tests,
-which the agent never sees.
-
-Score two questions.
-
-issue_clarity: is the problem statement specific enough to know what a correct fix must do?
-  0 - well specified: it is clear what a correct solution is.
-  1 - some details are missing, but there is a sensible reading of what a correct solution is.
-  2 - vague: there is room for ambiguity about what a correct solution is.
-  3 - almost impossible to know what a correct solution is without more information.
-
-test_scope: would the hidden tests accept every reasonable fix for the statement?
-  0 - the tests cover the statement and accept all reasonable solutions.
-  1 - the tests work, but some unusual solutions that are still correct may fail.
-  2 - the tests work, but some reasonable solutions may fail, for example because they expect a
-      name, message or implementation detail the statement never gives.
-  3 - the tests are too narrow, too broad, or check something other than what the statement asks.
-
-Judge only from what is shown. In `reason`, name the line of the statement or the test that
-decided each score.
+which the agent never sees. Judge only from what is shown.
 """
+
+LEVELS = ["0", "1", "2", "3"]
+
+QUESTIONS: dict[str, Question] = {
+    "issue_clarity": {
+        "question": (
+            "Is the problem statement specific enough to know what a correct fix must do? "
+            "0: well specified, it is clear what a correct solution is. "
+            "1: some details are missing, but there is a sensible reading of what a correct solution is. "
+            "2: vague, there is room for ambiguity about what a correct solution is. "
+            "3: almost impossible to know what a correct solution is without more information."
+        ),
+        "choices": LEVELS,
+    },
+    "test_scope": {
+        "question": (
+            "Would the hidden tests accept every reasonable fix for the statement? "
+            "0: the tests cover the statement and accept all reasonable solutions. "
+            "1: the tests work, but some unusual solutions that are still correct may fail. "
+            "2: the tests work, but some reasonable solutions may fail, for example because they expect a "
+            "name, message or implementation detail the statement never gives. "
+            "3: the tests are too narrow, too broad, or check something other than what the statement asks."
+        ),
+        "choices": LEVELS,
+    },
+}
+"""SWE-bench Verified's two annotation scales, as closed questions."""
 
 PASSING_SCORE = 1
 
 
 class JudgeVerdict(BaseModel):
+    """One judge's answers. A score is None when the judge answered ``Uncertain``.
+
+    Attributes:
+        probabilities: Per-question distributions over ``"0"``-``"3"``, when the backend reports them.
+    """
+
     model_id: str = ""
-    issue_clarity: int = Field(ge=0, le=3)
-    test_scope: int = Field(ge=0, le=3)
-    reason: str
+    issue_clarity: int | None
+    test_scope: int | None
+    uncertain_reasons: dict[str, str] = {}
+    probabilities: dict[str, dict[str, float]] | None = None
 
     @property
     def passed(self) -> bool:
-        return self.issue_clarity <= PASSING_SCORE and self.test_scope <= PASSING_SCORE
+        return all(score is not None and score <= PASSING_SCORE for score in (self.issue_clarity, self.test_scope))
 
 
-def judge_prompt(statement: str, source_patch: str, test_patch: str) -> str:
+def llm_judge(model_id: str) -> DecisionModel:
+    """A Bedrock model as a decision model, with strict tool use so answers fit the choices."""
+    return LLMDecisionModel(model=BedrockModel(model_id=model_id, strict_tools=True))
+
+
+def judge_state(statement: str, source_patch: str, test_patch: str) -> str:
     return (
+        f"{TASK_CONTEXT}\n"
         f"<problem_statement>\n{statement}\n</problem_statement>\n\n"
         f"<reference_fix>\n{source_patch}\n</reference_fix>\n\n"
         f"<hidden_tests>\n{test_patch}\n</hidden_tests>"
     )
 
 
-def judge_case(statement: str, source_patch: str, test_patch: str, models: list[Model | str]) -> list[JudgeVerdict]:
-    """One verdict per model. Pass distinct models; the judges must not include the model under test."""
-    prompt = judge_prompt(statement, source_patch, test_patch)
-    verdicts = []
-    for model in models:
-        agent = Agent(model=model, system_prompt=SYSTEM_PROMPT, callback_handler=None)
-        verdict = cast(JudgeVerdict, agent(prompt, structured_output_model=JudgeVerdict).structured_output)
-        verdict.model_id = model if isinstance(model, str) else str(model.get_config().get("model_id", ""))
-        verdicts.append(verdict)
-    return verdicts
+Judges = dict[str, DecisionModel]
+"""Judges by name, e.g. the model ID; the name goes on each verdict when the backend reports none."""
+
+
+async def judge_case_async(statement: str, source_patch: str, test_patch: str, judges: Judges) -> list[JudgeVerdict]:
+    """One verdict per judge, asked in parallel. The judges must not include the model under test."""
+    state = judge_state(statement, source_patch, test_patch)
+    results = await asyncio.gather(*(judge.ask(state, QUESTIONS) for judge in judges.values()))
+    return [_verdict(name, result) for name, result in zip(judges, results, strict=True)]
+
+
+def judge_case(statement: str, source_patch: str, test_patch: str, judges: Judges) -> list[JudgeVerdict]:
+    """Sync wrapper around ``judge_case_async``, run on a separate event loop."""
+    return run_async(lambda: judge_case_async(statement, source_patch, test_patch, judges))
+
+
+def _verdict(name: str, result: DecisionResult) -> JudgeVerdict:
+    scores: dict[str, int | None] = {}
+    uncertain: dict[str, str] = {}
+    for question_id in QUESTIONS:
+        answer = result.answers[question_id]
+        if isinstance(answer, Uncertain):
+            scores[question_id] = None
+            uncertain[question_id] = answer.reason or ""
+        else:
+            scores[question_id] = int(answer)
+    return JudgeVerdict(
+        model_id=result.metadata.model_id or name,
+        issue_clarity=scores["issue_clarity"],
+        test_scope=scores["test_scope"],
+        uncertain_reasons=uncertain,
+        probabilities=result.metadata.probabilities,
+    )
 
 
 def passes(verdicts: list[JudgeVerdict], unanimous: bool) -> bool:

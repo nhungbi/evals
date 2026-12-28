@@ -231,7 +231,7 @@ def test_agent_view_is_the_allowlist():
 
 
 def test_test_set_eligibility():
-    ok = [JudgeVerdict(issue_clarity=0, test_scope=1, reason="r")] * 3
+    ok = [JudgeVerdict(issue_clarity=0, test_scope=1)] * 3
 
     assert _case(judge_verdicts=ok).test_set_eligible
     assert not _case().test_set_eligible

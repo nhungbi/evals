@@ -1,7 +1,15 @@
 import subprocess
 from pathlib import Path
 
-from strands_evals.experimental.pr_datasets.judges import JudgeVerdict, calibrate, load_verified_labels, passes
+from strands.decisions import DecisionMetadata, DecisionModel, DecisionResult, Uncertain
+
+from strands_evals.experimental.pr_datasets.judges import (
+    JudgeVerdict,
+    calibrate,
+    judge_case,
+    load_verified_labels,
+    passes,
+)
 from strands_evals.experimental.pr_datasets.leakage import find_lookups
 from strands_evals.experimental.pr_datasets.quality import (
     B2,
@@ -110,7 +118,42 @@ def test_find_lookups():
 
 
 def _verdict(clarity, scope):
-    return JudgeVerdict(issue_clarity=clarity, test_scope=scope, reason="r")
+    return JudgeVerdict(issue_clarity=clarity, test_scope=scope)
+
+
+class FakeDecisionModel(DecisionModel):
+    """Answers every question with the given value, reporting optional probabilities."""
+
+    def __init__(self, answers, model_id=None, probabilities=None):
+        self.answers = answers
+        self.model_id = model_id
+        self.probabilities = probabilities
+        self.states = []
+
+    async def _ask(self, state, questions, **kwargs):
+        self.states.append((state, questions))
+        return DecisionResult(
+            answers=dict(self.answers),
+            metadata=DecisionMetadata(latency_ms=1, model_id=self.model_id, probabilities=self.probabilities),
+        )
+
+
+def test_judge_case_asks_every_decision_model_and_reads_uncertain_as_a_fail():
+    sure = FakeDecisionModel({"issue_clarity": "0", "test_scope": "1"}, probabilities={"test_scope": {"1": 0.9}})
+    unsure = FakeDecisionModel({"issue_clarity": "1", "test_scope": Uncertain("tests not shown")}, model_id="sys-one")
+
+    verdicts = judge_case("Bug", "+fix", "+test", {"judge-a": sure, "judge-b": unsure})
+
+    assert [(v.model_id, v.issue_clarity, v.test_scope, v.passed) for v in verdicts] == [
+        ("judge-a", 0, 1, True),
+        ("sys-one", 1, None, False),
+    ]
+    assert verdicts[0].probabilities == {"test_scope": {"1": 0.9}}
+    assert verdicts[1].uncertain_reasons == {"test_scope": "tests not shown"}
+    state, questions = sure.states[0]
+    assert "<problem_statement>\nBug\n</problem_statement>" in state and "<hidden_tests>\n+test" in state
+    assert set(questions) == {"issue_clarity", "test_scope"}
+    assert questions["issue_clarity"]["choices"] == ["0", "1", "2", "3"]
 
 
 def test_passes_unanimous_or_majority():

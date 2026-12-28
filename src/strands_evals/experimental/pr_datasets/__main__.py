@@ -9,6 +9,7 @@ from pathlib import Path
 from .environment import ContainerRuntime, check_environment
 from .fix_cases import StatementGenerator, build_fix_case, check_case, judge_fix_case, problem_statement
 from .github import GitHubClient
+from .judges import llm_judge
 from .miner import mine_merged_prs
 from .records import AuthorType, PullRequestRecord
 from .statements import generate_statement
@@ -46,7 +47,8 @@ def main(argv: list[str] | None = None) -> int:
         "--judge-model",
         action="append",
         default=[],
-        help="Bedrock model ID for a clarity and test-scope judge; repeat for each judge (three in the plan)",
+        help="Bedrock model ID for a clarity and test-scope judge, run as an LLMDecisionModel; repeat for each "
+        "judge (three in the plan). For System One backends, call judge_fix_case from Python.",
     )
     fix.add_argument(
         "--statement-model",
@@ -102,6 +104,7 @@ def _fix_cases(args: argparse.Namespace) -> int:
         sys.stderr.write(f"no records with a linked issue for {args.repo} in {args.store}; run `mine` first\n")
         return 1
     runtime = ContainerRuntime(args.runtime)
+    judges = {model_id: llm_judge(model_id) for model_id in args.judge_model}
     args.out.mkdir(parents=True, exist_ok=True)
     built = checked = eligible = 0
     for record in records:
@@ -112,8 +115,8 @@ def _fix_cases(args: argparse.Namespace) -> int:
         if not check_case(case, runtime):
             continue
         checked += 1
-        if args.judge_model:
-            judge_fix_case(case, args.judge_model)
+        if judges:
+            judge_fix_case(case, judges)
         eligible += case.test_set_eligible
         (args.out / f"{case.case_id}.json").write_text(case.model_dump_json(indent=2))
     sys.stdout.write(

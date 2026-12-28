@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
-from strands.models.model import Model
 
 from .environment import (
     REPO_DIR,
@@ -36,7 +35,7 @@ from .environment import (
     spec_for,
     write_contexts,
 )
-from .judges import JudgeVerdict, judge_case, passes
+from .judges import Judges, JudgeVerdict, judge_case, passes
 from .quality import B2_PRIVATE, PORT, Interface, changed_interfaces, interface_hint, tag_case
 from .records import AuthorType, PullRequestRecord
 from .statements import find_leaks
@@ -307,9 +306,9 @@ def build_fix_case(
     )
 
 
-def judge_fix_case(case: FixCase, models: list[Model | str]) -> FixCase:
-    """Add one verdict per judge model to ``case`` (in place) and return it."""
-    case.judge_verdicts = judge_case(case.problem_statement, case.source_patch, case.test_patch, models)
+def judge_fix_case(case: FixCase, judges: Judges) -> FixCase:
+    """Add one verdict per judge to ``case`` (in place) and return it."""
+    case.judge_verdicts = judge_case(case.problem_statement, case.source_patch, case.test_patch, judges)
     return case
 
 
