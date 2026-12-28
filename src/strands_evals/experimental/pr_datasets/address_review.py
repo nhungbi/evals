@@ -139,10 +139,7 @@ def build_address_cases(
     ensure_commit(clone, merge)
     pre = pre_merge_sha(clone, merge)
     cases = []
-    for round_ in labels.rounds:
-        kept = [c for c in round_.comments if c.kept and c.link is not None and c.link.acted_on]
-        if round_.skipped or not kept:
-            continue
+    for round_, kept in labels.acted_on():
         linked = [sha for c in kept for sha in c.link.commits]  # type: ignore[union-attr]
         last = max(linked, key=lambda sha: ([round_.head_sha, *round_.later_commits]).index(sha))
         files = _linked_files(clone, round_, kept)
@@ -349,6 +346,7 @@ class JudgeError(RuntimeError):
 
 def checklist_errors(requirements: Sequence[_RequirementOut], comments: Sequence[CommentToAddress]) -> list[str]:
     known = {c.id for c in comments}
+    criteria = {c.id: c.criterion for c in comments}
     errors = []
     ids = [r.id for r in requirements]
     if len(set(ids)) != len(ids):
@@ -360,6 +358,8 @@ def checklist_errors(requirements: Sequence[_RequirementOut], comments: Sequence
             errors.append(f"{r.id} names no comment")
         if unknown := [c for c in r.comment_ids if c not in known]:
             errors.append(f"{r.id} names unknown comments {unknown}")
+        if len({criteria[c] for c in r.comment_ids if c in criteria}) > 1:
+            errors.append(f"{r.id} covers comments with different criteria")
     covered = {c for r in requirements for c in r.comment_ids}
     if missing := [c.id for c in comments if c.id not in covered]:
         errors.append(f"comments not covered by any requirement: {missing}")
@@ -569,8 +569,8 @@ def _code_near(tree: Path | None, case: AddressCase, patch: str) -> str:
     spots = {(c.path, c.line) for c in case.comments if c.path}
     path = None
     for line in patch.splitlines():
-        if line.startswith("+++ b/"):
-            path = line[6:]
+        if header := re.match(r"^diff --git a/(\S+) b/", line):
+            path = header.group(1)  # the old name: the head's code is what the hunk's line numbers refer to
         elif (hunk := re.match(r"^@@ -(\d+)", line)) and path:
             spots.add((path, int(hunk.group(1))))
     return "\n\n".join(f"{p}:\n{nearby_code(tree, p, n)}" for p, n in sorted(spots, key=str))

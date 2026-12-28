@@ -380,7 +380,12 @@ def _judge_check(args: argparse.Namespace) -> int:
             {
                 "summary": check.model_dump(),
                 "verdicts": [
-                    {"example_id": e.example_id, "kind": e.kind, "label": e.label, **v.model_dump()}
+                    {
+                        "example_id": e.example_id,
+                        "kind": e.kind,
+                        "label": e.label,
+                        **(v.model_dump() if v else {"error": True}),
+                    }
                     for e, v in zip(examples, verdicts, strict=True)
                 ],
             },

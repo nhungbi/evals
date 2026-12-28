@@ -152,6 +152,7 @@ NO_CRITERION = "none of these"
 _SEVERITY = re.compile(
     r"^\s*\*\*\s*(Issue \(Important\)|Important|Critical|Issue|Suggestion|Nit|Question)\s*\**", re.IGNORECASE
 )
+_FIX_REPORT = re.compile(r"\s*(?:Fixed|Checked|Addressed|Done) in\b", re.IGNORECASE)
 _DIFF_FILE = re.compile(r"^diff --git a/(\S+) b/(\S+)$", re.MULTILINE)
 
 
@@ -260,8 +261,14 @@ class ReviewLabels(BaseModel):
     rounds: list[ReviewRound]
     modern_sha: str | None = None
 
-    def kept(self) -> list[LabeledComment]:
-        return [c for r in self.rounds if r.skipped is None for c in r.comments if c.kept]
+    def acted_on(self) -> list[tuple["ReviewRound", list[LabeledComment]]]:
+        """Each used round with its kept comments the linker found acted on: what review and address cases use."""
+        found = []
+        for round_ in self.rounds:
+            kept = [c for c in round_.comments if c.kept and c.link is not None and c.link.acted_on]
+            if round_.skipped is None and kept:
+                found.append((round_, kept))
+        return found
 
 
 # --- Rounds -----------------------------------------------------------------------------------
@@ -436,11 +443,17 @@ def rebased_base(clone: Path, pre_merge: str, base: str, sha: str) -> str:
 
 
 def _ineligible(item: Feedback, record: PullRequestRecord) -> str | None:
-    """FineCR EC2, except that Strandly is kept (and tagged by its author type)."""
+    """FineCR EC2, except that Strandly is kept (and tagged by its author type).
+
+    Strandly's own reports of a fix it pushed ("Fixed in abc123") speak for the author's side, which
+    EC2 drops, so they are dropped too.
+    """
     if item.author.login is not None and item.author.login == record.author.login:
         return "written by the PR author"
     if item.author.type == AuthorType.OTHER_BOT:
         return "written by a bot other than Strandly"
+    if item.author.type == AuthorType.STRANDLY and _FIX_REPORT.match(item.body):
+        return "Strandly reporting its own fix"
     return None
 
 

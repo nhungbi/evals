@@ -336,3 +336,23 @@ def test_push_back_symbol_copies_only_rename_names_the_head_had():
     on_head = _case([_comment("c1", body="`helper` hides errors")], developer_patch=patch)
     (pushed,) = ar.push_back_cases(on_head)
     assert pushed.push_back_kind == "symbol" and pushed.comments[0].body == "`helper_impl` hides errors"
+
+
+def test_a_requirement_may_not_cover_comments_of_two_criteria():
+    comments = [_comment("a", criterion="Naming clarity"), _comment("b", criterion="Ask for appropriate tests")]
+    merged = [ar._RequirementOut(id="Q1", text="x", comment_ids=["a", "b"])]
+    assert ar.checklist_errors(merged, comments) == ["Q1 covers comments with different criteria"]
+
+
+def test_code_near_reads_a_deleted_files_own_hunk(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "a.py").write_text("a\n")
+    (tmp_path / "b.py").write_text("\n".join(f"line {n}" for n in range(1, 40)) + "\n")
+    case = _case([ar.CommentToAddress(id="c", body="x", kind="general")])
+    patch = (
+        "diff --git a/pkg/a.py b/pkg/a.py\n--- a/pkg/a.py\n+++ b/pkg/a.py\n@@ -1 +1 @@\n-a\n+b\n"
+        "diff --git a/b.py b/b.py\ndeleted file mode 100644\n--- a/b.py\n+++ /dev/null\n"
+        "@@ -30,2 +0,0 @@\n-line 30\n-line 31\n"
+    )
+    near = ar._code_near(tmp_path, case, patch)
+    assert "b.py:\n24: line 24" in near and "pkg/a.py:\n1: a" in near

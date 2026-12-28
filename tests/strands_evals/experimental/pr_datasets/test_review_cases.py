@@ -304,7 +304,13 @@ def test_load_crjudgebench_uses_the_focused_input(tmp_path):
     first, second = rv.load_crjudgebench(path)
 
     assert (first.kind, first.label, first.tree_state, first.sha, first.body) == ("negation", False, "base", "abc", "")
-    assert first.comment.model_dump() == {"body": "is used", "kind": "inline", "path": "a.py", "diff_hunk": "@@"}
+    assert first.comment.model_dump() == {
+        "body": "is used",
+        "kind": "inline",
+        "path": "a.py",
+        "line": None,
+        "diff_hunk": "@@",
+    }
     assert "perturb" not in first.example_id and "right" not in first.model_dump_json(exclude={"label"})
     assert second.kind == "original" and second.label
 
@@ -481,3 +487,57 @@ def test_summaries_of_nothing_are_none():
         "judged_precision": None,
         "without_issues": 0,
     }
+
+
+def test_stage_2_shows_each_issue_with_its_reviewer_comments():
+    reference = [_ref("c1")]
+    call = Scripted(_Decisions=[_decisions(R1=["G1"])] * 3)
+    run_async(
+        lambda: rv.match_issues(call, [_issue("R1", ["c1"])], [rv.GeneratedComment(body="g")], reference=reference)
+    )
+    assert "<reviewer_comment>\ncomment c1\n</reviewer_comment>" in call.calls[0][1]
+
+
+def test_a_judge_without_a_checkout_is_refused():
+    case = _case([_ref("c1")], issues=[_issue("R1", ["c1"])])
+    with pytest.raises(ValueError, match="needs the checkout"):
+        run_async(lambda: rv.grade_review(Scripted(), case, [rv.GeneratedComment(body="g")], judge=Scripted()))
+
+
+def test_judge_check_counts_errors_and_reports_macro_f1():
+    def ex(label):
+        return rv.JudgeExample(
+            example_id="x",
+            repo="o/r",
+            sha="s",
+            tree_state="head",
+            title="",
+            body="",
+            patch="",
+            comment=rv.CommentToJudge(body="b"),
+            label=label,
+            kind="original" if label else "negation",
+        )
+
+    check = rv.summarize_judge([ex(True), ex(True), ex(False), ex(False)], [True, None, False, True])
+    assert (check.errors, check.accuracy, check.precision_trustworthy, check.precision_untrustworthy) == (
+        1,
+        0.5,
+        0.5,
+        1.0,
+    )
+    assert check.macro_f1 == pytest.approx((2 * 0.5 * 0.5 / 1.0 + 2 * 1.0 * 0.5 / 1.5) / 2)
+
+
+def test_grown_reference_ids_stay_unique_across_growths():
+    case = _case([_ref("c1")])
+    check = rv.JudgeCheck(examples=1, accuracy=1, invalid_caught=1.0, valid_kept=1, trustworthy_rate=1, true_rate=1)
+    yes = {0: rv.Trust(trustworthy=True, reason="")}
+    no_match = rv.MatchResult(raised=[], matches={})
+    once = rv.grow_reference(case, [rv.GeneratedComment(body="g")], no_match, yes, "llm:m", check, 0.5)
+    twice = rv.grow_reference(once, [rv.GeneratedComment(body="h")], no_match, yes, "llm:m", check, 0.5)
+    assert [(c.id, c.kind) for c in twice.reference] == [
+        ("c1", "inline"),
+        ("llm:m:1", "general"),
+        ("llm:m:2", "general"),
+    ]

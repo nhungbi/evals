@@ -29,6 +29,7 @@
 
 import hashlib
 import json
+import logging
 import random
 import re
 import subprocess
@@ -47,6 +48,7 @@ from .environment import ensure_clone, ensure_commit, export_tree, pre_merge_sha
 from .records import AuthorType, PullRequestRecord
 from .review_comments import ReviewLabels
 
+logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 MAX_GENERATED_COMMENTS = 10
@@ -138,10 +140,7 @@ def build_review_cases(labels: ReviewLabels, record: PullRequestRecord, clones: 
     ensure_commit(clone, merge)
     pre = pre_merge_sha(clone, merge)
     cases = []
-    for round_ in labels.rounds:
-        kept = [c for c in round_.comments if c.kept and c.link is not None and c.link.acted_on]
-        if round_.skipped or not kept:
-            continue
+    for round_, kept in labels.acted_on():
         base = _git(clone, "merge-base", pre, round_.head_sha).strip()
         reference = [
             ReferenceComment(
@@ -355,14 +354,17 @@ async def match_issues(
     generated: Sequence[GeneratedComment],
     tree: Path | None = None,
     seed: int = 0,
+    reference: Sequence[ReferenceComment] = (),
 ) -> MatchResult:
-    """FineCR's stage 2 in three orders, with a 2-of-3 vote."""
+    """FineCR's stage 2 in three orders, with a 2-of-3 vote; each issue is shown with its ``reference`` comments."""
     if not issues or not generated:
         return MatchResult(raised=[], matches={})
     runs: list[dict[str, list[int] | None]] = []
     for order in MATCH_ORDERS:
         issue_order, comment_order = _ordered(len(issues), len(generated), order, seed)
-        prompt = _stage2_prompt([issues[i] for i in issue_order], [(g, generated[g]) for g in comment_order], tree)
+        prompt = _stage2_prompt(
+            [issues[i] for i in issue_order], [(g, generated[g]) for g in comment_order], tree, reference
+        )
         result = await call(STAGE2_SYSTEM, prompt, _Decisions, [])
         decided: dict[str, list[int] | None] = {i.id: None for i in issues}
         for d in result.decisions:
@@ -394,9 +396,18 @@ def _ordered(n_issues: int, n_comments: int, order: str, seed: int) -> tuple[lis
 
 
 def _stage2_prompt(
-    issues: Sequence[Issue], generated: Sequence[tuple[int, GeneratedComment]], tree: Path | None
+    issues: Sequence[Issue],
+    generated: Sequence[tuple[int, GeneratedComment]],
+    tree: Path | None,
+    reference: Sequence[ReferenceComment] = (),
 ) -> str:
-    issue_blocks = "\n".join(f"<issue id={i.id!r}>\n{i.text}\n</issue>" for i in issues)
+    bodies = {c.id: c.body for c in reference}
+    issue_blocks = "\n".join(
+        f"<issue id={i.id!r}>\n{i.text}\n"
+        + "".join(f"<reviewer_comment>\n{bodies[c]}\n</reviewer_comment>\n" for c in i.comment_ids if c in bodies)
+        + "</issue>"
+        for i in issues
+    )
     comment_blocks = []
     for index, g in generated:
         where = f"file: {g.path}, line: {g.line}\n" if g.path else "general comment\n"
@@ -514,6 +525,7 @@ class CommentToJudge(BaseModel):
     body: str
     kind: str = "inline"
     path: str | None = None
+    line: int | None = None
     diff_hunk: str | None = None
 
 
@@ -597,7 +609,8 @@ async def judge_comment(
     comment: CommentToJudge,
     state: str = "the reviewed head, with the patch applied",
 ) -> Trust:
-    where = f"file: {comment.path}\n<diff_hunk>\n{comment.diff_hunk}\n</diff_hunk>\n" if comment.path else ""
+    line = f", line: {comment.line}" if comment.line else ""
+    where = f"file: {comment.path}{line}\n<diff_hunk>\n{comment.diff_hunk}\n</diff_hunk>\n" if comment.path else ""
     prompt = (
         f"<pull_request>\ntitle: {title}\n\n{body}\n</pull_request>\n\n"
         f"<review_comment kind={comment.kind!r}>\n{where}<text>\n{comment.body}\n</text>\n</review_comment>"
@@ -630,15 +643,21 @@ async def grade_review(
     """
     if not case.issues:
         raise ValueError(f"case=<{case.case_id}> | derive its issues first")
+    if judge is not None and tree is None:
+        raise ValueError("the right-or-wrong judge needs the checkout (tree)")
     generated = list(generated)[:MAX_GENERATED_COMMENTS]
     issues = exclude_producers(case.issues, excluded_producers)
-    result = await match_issues(call, issues, generated, tree)
+    result = await match_issues(call, issues, generated, tree, reference=case.reference)
     verdicts: dict[int, Trust] = {}
     if judge is not None and tree is not None:
         unmatched = set(range(len(generated))) - result.matched_comments()
         for index in sorted(unmatched):
             g = generated[index]
-            comment = CommentToJudge(body=g.body, kind="inline" if g.path else "general", path=g.path)
+            # Generated comments have no diff hunk; the code around their line stands in for it.
+            hunk = nearby_code(tree, g.path, g.line) if g.path else None
+            comment = CommentToJudge(
+                body=g.body, kind="inline" if g.path else "general", path=g.path, line=g.line, diff_hunk=hunk
+            )
             verdicts[index] = await judge_comment(judge, tree, case.diff, case.title, case.body, comment)
     accepted = {i for i, v in verdicts.items() if v.trustworthy} if judge is not None else None
     return Grade(
@@ -821,40 +840,65 @@ class JudgeCheck(BaseModel):
     trustworthy_rate: float
     true_rate: float
     caught_by_kind: dict[str, float] = Field(default_factory=dict)
+    precision_trustworthy: float | None = None
+    precision_untrustworthy: float | None = None
+    macro_f1: float | None = None
+    errors: int = 0
+    """Examples the judge gave no verdict on (an error); they count as wrong in ``accuracy``, as the README asks."""
 
 
-def summarize_judge(examples: Sequence[JudgeExample], predictions: Sequence[bool]) -> JudgeCheck:
+def summarize_judge(examples: Sequence[JudgeExample], predictions: Sequence[bool | None]) -> JudgeCheck:
+    """CRJudgeBench's measures; a ``None`` prediction is an error, wrong for either label."""
     pairs = list(zip(examples, predictions, strict=True))
     false = [(e, p) for e, p in pairs if not e.label]
     true = [(e, p) for e, p in pairs if e.label]
     kinds = sorted({e.kind for e, _ in false})
     n = len(pairs)
+
+    def precision(label: bool) -> float | None:
+        called = [e for e, p in pairs if p is label]
+        return sum(e.label is label for e in called) / len(called) if called else None
+
+    def f1(label: bool) -> float:
+        p = precision(label) or 0.0
+        group = true if label else false
+        r = sum(pred is label for _, pred in group) / len(group) if group else 0.0
+        return 2 * p * r / (p + r) if p + r else 0.0
+
     return JudgeCheck(
         examples=n,
-        accuracy=sum(e.label == p for e, p in pairs) / n if n else 0.0,
-        invalid_caught=sum(not p for _, p in false) / len(false) if false else None,
-        valid_kept=sum(p for _, p in true) / len(true) if true else None,
-        trustworthy_rate=sum(p for _, p in pairs) / n if n else 0.0,
+        accuracy=sum(e.label is p for e, p in pairs) / n if n else 0.0,
+        invalid_caught=sum(p is False for _, p in false) / len(false) if false else None,
+        valid_kept=sum(p is True for _, p in true) / len(true) if true else None,
+        trustworthy_rate=sum(p is True for _, p in pairs) / n if n else 0.0,
         true_rate=len(true) / n if n else 0.0,
         caught_by_kind={
-            k: sum(not p for e, p in false if e.kind == k) / sum(1 for e, _ in false if e.kind == k) for k in kinds
+            k: sum(p is False for e, p in false if e.kind == k) / sum(1 for e, _ in false if e.kind == k) for k in kinds
         },
+        precision_trustworthy=precision(True),
+        precision_untrustworthy=precision(False),
+        macro_f1=(f1(True) + f1(False)) / 2 if n else None,
+        errors=sum(p is None for _, p in pairs),
     )
 
 
 async def check_judge(
     call: StructuredCall, examples: Sequence[JudgeExample], tree_for: Callable[[JudgeExample], Path]
-) -> tuple[JudgeCheck, list[Trust]]:
-    """Run the judge on every example, one at a time, and summarize."""
-    verdicts = []
+) -> tuple[JudgeCheck, list[Trust | None]]:
+    """Run the judge on every example, one at a time, and summarize; a failed call is counted as an error."""
+    verdicts: list[Trust | None] = []
     for e in examples:
         state = (
             "the reviewed head, with the patch applied"
             if e.tree_state == "head"
             else "the base commit; the patch is not applied"
         )
-        verdicts.append(await judge_comment(call, tree_for(e), e.patch, e.title, e.body, e.comment, state))
-    return summarize_judge(examples, [v.trustworthy for v in verdicts]), verdicts
+        try:
+            verdicts.append(await judge_comment(call, tree_for(e), e.patch, e.title, e.body, e.comment, state))
+        except Exception as error:  # one failed call shouldn't end the check
+            logger.warning("example=<%s> | judge failed: %s", e.example_id, error)
+            verdicts.append(None)
+    return summarize_judge(examples, [v.trustworthy if v else None for v in verdicts]), verdicts
 
 
 # --- Reference growth -------------------------------------------------------------------------
@@ -872,6 +916,9 @@ def grow_reference(
     """A copy of ``case`` with the unmatched generated comments the judge accepted added to the reference.
 
     Refuses unless the judge caught at least ``min_invalid_caught`` of the wrong comments in its check.
+    The added comments have no criterion and the case's issues are left as they are: derive the issues
+    again (``derive_issues``) before grading against the grown reference, which changes the list earlier
+    reviewers were graded on.
     """
     if judge_check.invalid_caught is None or judge_check.invalid_caught < min_invalid_caught:
         raise ValueError(
@@ -879,10 +926,17 @@ def grow_reference(
             "check it before adding findings"
         )
     matched = result.matched_comments()
+    accepted = [g for i, g in enumerate(generated) if i not in matched and i in verdicts and verdicts[i].trustworthy]
     added = [
-        ReferenceComment(id=f"{producer}:{i}", producer=producer, body=g.body, path=g.path, line=g.line)
-        for i, g in enumerate(generated)
-        if i not in matched and i in verdicts and verdicts[i].trustworthy
+        ReferenceComment(
+            id=f"{producer}:{len(case.reference) + n}",
+            producer=producer,
+            body=g.body,
+            kind="inline" if g.path else "general",
+            path=g.path,
+            line=g.line,
+        )
+        for n, g in enumerate(accepted)
     ]
     return case.model_copy(update={"reference": [*case.reference, *added]})
 

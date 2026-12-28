@@ -215,7 +215,7 @@ def test_label_record_screens_classifies_links_and_checks_strandly(pr_clone, mon
     labels, (screener, classifier, linker), (c1, c_b, c2) = _labeled(pr_clone, monkeypatch)
 
     comments = {c.feedback.id: c for c in labels.rounds[0].comments}
-    assert sorted(c.feedback.id for c in labels.kept()) == ["h1", "s1"]
+    assert sorted(c.feedback.id for _, kept in labels.acted_on() for c in kept) == ["h1", "s1"]
     assert comments["d1"].dropped == "not actionable" and comments["d1"].criterion is None
     human = comments["h1"]
     assert (human.criterion, human.category, human.defect) == (
@@ -239,7 +239,7 @@ def test_label_record_screens_classifies_links_and_checks_strandly(pr_clone, mon
 def test_uncertain_screener_answer_is_not_actionable(pr_clone, monkeypatch):
     labels, (_, classifier, linker), _ = _labeled(pr_clone, monkeypatch, screener_answer=Uncertain("unclear"))
 
-    assert labels.kept() == [] and classifier.calls == [] and linker.calls == []
+    assert labels.acted_on() == [] and classifier.calls == [] and linker.calls == []
     assert {c.dropped for c in labels.rounds[0].comments} == {"not actionable"}
 
 
@@ -381,3 +381,15 @@ def test_a_comment_whose_labeling_keeps_failing_is_dropped_not_the_pr(pr_clone, 
 
 def _own_text(state):
     return state.split("<text>\n", 1)[1].split("\n</text>", 1)[0]
+
+
+def test_strandly_reporting_its_own_fix_is_not_review():
+    record = _record(
+        [_commit("c1", 0)],
+        inline=[
+            _inline("s1", STRANDLY, "Fixed in 9faf26f. Both now keep it.", "c1", 5),
+            _inline("s2", STRANDLY, "**Important**: races", "c1", 6),
+        ],
+    )
+    (round_,) = rc.extract_rounds(record)
+    assert {c.feedback.id: c.dropped for c in round_.comments} == {"s1": "Strandly reporting its own fix", "s2": None}
