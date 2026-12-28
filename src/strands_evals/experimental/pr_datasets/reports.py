@@ -1,0 +1,189 @@
+"""Reports per the plan's component 21, each split into the held-out test set and training.
+
+- **Fix:** pass rate (all tests pass) and mean partial-credit score, by tag, PR author type and how
+  the start state was built.
+- **Review:** CorrectRate, recall, strict and judge-checked precision, for all kept comments and for
+  defects only, and by criterion (FineCR's metrics, macro over cases).
+- **Address review:** solved rate, CorrectRate and mean RSR, by criterion; push-back cases on their own.
+- **Online:** the share of Strandly's actionable comments developers acted on, by Strandly's severity
+  label (Martian's online metric), with human reviewers' rate next to it.
+"""
+
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import TypeVar
+
+from pydantic import BaseModel, Field
+
+from .address_review import AddressCase, AddressGrade
+from .fix_cases import FixCase, FixGrade
+from .records import AuthorType
+from .review_cases import Grade, Score, Summary, summarize
+from .review_comments import ReviewLabels
+from .splits import Split
+
+K = TypeVar("K")
+
+
+class Rate(BaseModel):
+    cases: int
+    passed: float
+    mean_score: float | None = None
+
+
+class FixReport(BaseModel):
+    overall: Rate
+    by_tag: dict[str, Rate] = Field(default_factory=dict)
+    by_author: dict[str, Rate] = Field(default_factory=dict)
+    by_construction: dict[str, Rate] = Field(default_factory=dict)
+
+
+def fix_report(cases: Sequence[FixCase], grades: Mapping[str, FixGrade]) -> FixReport:
+    """Over the cases that have a grade; a case with several tags counts under each."""
+    graded = [(c, grades[c.case_id]) for c in cases if c.case_id in grades]
+
+    def rate(items: Sequence[tuple[FixCase, FixGrade]]) -> Rate:
+        n = len(items)
+        return Rate(
+            cases=n,
+            passed=sum(g.passed for _, g in items) / n if n else 0.0,
+            mean_score=sum(g.score for _, g in items) / n if n else None,
+        )
+
+    by_tag: dict[str, list[tuple[FixCase, FixGrade]]] = defaultdict(list)
+    for item in graded:
+        for tag in item[0].tags or ["untagged"]:
+            by_tag[tag].append(item)
+    return FixReport(
+        overall=rate(graded),
+        by_tag={k: rate(v) for k, v in sorted(by_tag.items())},
+        by_author={k: rate(v) for k, v in _group(graded, lambda i: _author(i[0].pr_author_type)).items()},
+        by_construction={k: rate(v) for k, v in _group(graded, lambda i: i[0].construction).items()},
+    )
+
+
+class ReviewReport(BaseModel):
+    overall: Summary
+    defects: Summary
+    by_criterion: dict[str, Summary] = Field(default_factory=dict)
+
+
+def review_report(grades: Sequence[Grade]) -> ReviewReport:
+    by_criterion: dict[str, list[Score]] = defaultdict(list)
+    for grade in grades:
+        for criterion, score in grade.score.by_criterion.items():
+            by_criterion[criterion].append(score)
+    return ReviewReport(
+        overall=summarize([g.score.overall for g in grades]),
+        defects=summarize([g.score.defects for g in grades if g.score.defects is not None]),
+        by_criterion={k: summarize(v) for k, v in sorted(by_criterion.items())},
+    )
+
+
+class AddressSummary(BaseModel):
+    cases: int
+    solved_rate: float
+    correct_rate: float
+    mean_rsr: float
+
+
+class CriterionRSR(BaseModel):
+    """Per criterion, RRSJ only: resolution tests belong to the whole case."""
+
+    cases: int
+    correct_rate: float
+    mean_rsr: float
+
+
+class AddressReport(BaseModel):
+    overall: AddressSummary
+    by_criterion: dict[str, CriterionRSR] = Field(default_factory=dict)
+    push_back: Rate | None = None
+
+
+def address_report(cases: Sequence[AddressCase], grades: Mapping[str, AddressGrade]) -> AddressReport:
+    graded = [(c, grades[c.case_id]) for c in cases if c.case_id in grades]
+    normal = [(g, g.resolution) for c, g in graded if not c.push_back and g.resolution is not None]
+    pushed = [g for c, g in graded if c.push_back]
+    n = len(normal)
+    overall = AddressSummary(
+        cases=n,
+        solved_rate=sum(g.solved for g, _ in normal) / n if n else 0.0,
+        correct_rate=sum(r.correct for _, r in normal) / n if n else 0.0,
+        mean_rsr=sum(r.rsr for _, r in normal) / n if n else 0.0,
+    )
+    per: dict[str, list[tuple[float, bool]]] = defaultdict(list)
+    for _, r in normal:
+        for criterion, value in r.by_criterion.items():
+            per[criterion].append(value)
+    by_criterion = {
+        k: CriterionRSR(
+            cases=len(v), correct_rate=sum(ok for _, ok in v) / len(v), mean_rsr=sum(x for x, _ in v) / len(v)
+        )
+        for k, v in sorted(per.items())
+    }
+    push_back = Rate(cases=len(pushed), passed=sum(g.solved for g in pushed) / len(pushed)) if pushed else None
+    return AddressReport(overall=overall, by_criterion=by_criterion, push_back=push_back)
+
+
+class ActedOn(BaseModel):
+    actionable: int
+    acted_on: int
+
+    @property
+    def rate(self) -> float | None:
+        return self.acted_on / self.actionable if self.actionable else None
+
+
+class OnlineReport(BaseModel):
+    strandly: ActedOn
+    strandly_by_severity: dict[str, ActedOn] = Field(default_factory=dict)
+    human: ActedOn
+
+
+def online_report(labels: Iterable[ReviewLabels]) -> OnlineReport:
+    """Acted-on rates over screened, labeled and linked comments in used rounds."""
+    counts: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for record in labels:
+        for round_ in record.rounds:
+            if round_.skipped:
+                continue
+            for c in round_.comments:
+                if not c.actionable or c.criterion is None or c.link is None:
+                    continue
+                keys = ["human"]
+                if c.feedback.author.type == AuthorType.STRANDLY:
+                    keys = ["strandly", f"strandly:{c.feedback.severity or 'unlabeled'}"]
+                for key in keys:
+                    counts[key][0] += 1
+                    counts[key][1] += c.link.acted_on
+
+    def acted(key: str) -> ActedOn:
+        actionable, acted_on = counts.get(key, [0, 0])
+        return ActedOn(actionable=actionable, acted_on=acted_on)
+
+    severities = sorted(k.split(":", 1)[1] for k in counts if k.startswith("strandly:"))
+    return OnlineReport(
+        strandly=acted("strandly"),
+        strandly_by_severity={s: acted(f"strandly:{s}") for s in severities},
+        human=acted("human"),
+    )
+
+
+def by_split(items: Iterable[K], split_of: Callable[[K], Split]) -> dict[Split, list[K]]:
+    """Group cases or grades by split, so each report is made once per side."""
+    grouped: dict[Split, list[K]] = {"test": [], "train": []}
+    for item in items:
+        grouped[split_of(item)].append(item)
+    return grouped
+
+
+def _group(items: Iterable[K], key: Callable[[K], str]) -> dict[str, list[K]]:
+    grouped: dict[str, list[K]] = defaultdict(list)
+    for item in items:
+        grouped[key(item)].append(item)
+    return dict(sorted(grouped.items()))
+
+
+def _author(author_type: AuthorType | None) -> str:
+    return author_type.value if author_type else "untagged"

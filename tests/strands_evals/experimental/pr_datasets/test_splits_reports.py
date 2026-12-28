@@ -1,0 +1,214 @@
+from datetime import datetime, timezone
+
+import pytest
+
+from strands_evals._async import run_async
+from strands_evals.experimental.pr_datasets import address_review as ar
+from strands_evals.experimental.pr_datasets import reports, splits
+from strands_evals.experimental.pr_datasets import review_cases as rv
+from strands_evals.experimental.pr_datasets.fix_cases import FixCase, FixGrade
+from strands_evals.experimental.pr_datasets.records import Author, AuthorType, PullRequestRecord
+from strands_evals.experimental.pr_datasets.review_comments import (
+    Feedback,
+    LabeledComment,
+    Link,
+    ReviewLabels,
+    ReviewRound,
+)
+
+CUTOFF = datetime(2026, 12, 10, tzinfo=timezone.utc)
+
+
+def _pr(number, day, author=AuthorType.HUMAN, related=()):
+    when = datetime(2026, 12, day, tzinfo=timezone.utc)
+    return PullRequestRecord(
+        repo="o/r",
+        number=number,
+        url="u",
+        title=f"PR {number}",
+        body="",
+        author=Author(login="a", type=author),
+        created_at=when,
+        merged_at=when,
+        base_ref="main",
+        base_sha="b",
+        head_sha="h",
+        related_prs=list(related),
+    )
+
+
+def test_split_by_date_strandly_to_training_and_related_groups_together():
+    records = [
+        _pr(1, 5),
+        _pr(2, 15),
+        _pr(3, 16, author=AuthorType.STRANDLY),
+        _pr(4, 17, related=[5]),
+        _pr(5, 18, related=[4, 6]),
+        _pr(6, 2, related=[5]),
+        _pr(7, 20, related=[99]),
+    ]
+
+    decisions = splits.assign_splits(records, CUTOFF)
+
+    assert {n: decisions[("o/r", n)].split for n in range(1, 8)} == {
+        1: "train",
+        2: "test",
+        3: "train",
+        4: "train",
+        5: "train",
+        6: "train",
+        7: "test",
+    }
+    assert decisions[("o/r", 3)].reason == "written by Strandly"
+    assert decisions[("o/r", 4)].reason == "related PR #6: merged on or before 2026-12-10"
+    assert decisions[("o/r", 4)].group == [4, 5, 6] and decisions[("o/r", 7)].group == [7]
+
+
+def test_case_split_needs_the_pr_side_the_case_gate_and_a_clean_memorization_check():
+    test_side = splits.SplitDecision(repo="o/r", pr=1, split="test", reason="r")
+    clean = splits.MemorizationCheck(case_id="c", severity="weak", probes=[])
+    strong = clean.model_copy(update={"severity": "strong"})
+    assert splits.case_split(test_side, True, clean) == "test"
+    assert splits.case_split(test_side, True, None) == "train"
+    assert splits.case_split(test_side, True, strong) == "train"
+    assert splits.case_split(test_side, False, clean) == "train"
+    assert splits.case_split(test_side.model_copy(update={"split": "train"}), True, clean) == "train"
+
+
+class Scripted:
+    def __init__(self, **replies):
+        self.replies = {k: list(v) for k, v in replies.items()}
+        self.calls = []
+
+    async def __call__(self, system, prompt, output, tools):
+        self.calls.append((output.__name__, prompt))
+        return output.model_validate(self.replies[output.__name__].pop(0))
+
+
+def test_check_memorization_takes_the_strongest_rating_and_hides_gold_from_the_target():
+    target = Scripted(_Answer=[{"answer": "no idea"}, {"answer": "if x is None: return None"}])
+    judge = Scripted(
+        _Rating=[{"severity": "none", "recalled": []}, {"severity": "strong", "recalled": ["the None check"]}]
+    )
+
+    check = run_async(
+        lambda: splits.check_memorization(
+            target, judge, "c", "o/r", 4, "Fix parse", gold="+    if x is None:", statement="parse(None) crashes"
+        )
+    )
+
+    assert check.severity == "strong" and check.contaminated
+    assert [p.name for p in check.probes] == ["pr", "statement"]
+    assert all("if x is None" not in prompt for _, prompt in target.calls)
+    assert "+    if x is None:" in judge.calls[1][1]
+
+
+def test_probes_skip_the_statement_when_there_is_none():
+    assert [name for name, _ in splits.probes("o/r", 1, "t", None, "ask")] == ["pr"]
+
+
+# --- Reports ---------------------------------------------------------------------------------
+
+
+def _fix(case_id, tags=(), author=AuthorType.HUMAN, construction="pre-merge"):
+    return FixCase.model_construct(case_id=case_id, tags=list(tags), pr_author_type=author, construction=construction)
+
+
+def test_fix_report_by_tag_author_and_construction():
+    cases = [
+        _fix("a", ["B3"]),
+        _fix("b", ["B3", "port"], construction="code-mapping"),
+        _fix("c", author=None),
+        _fix("d"),
+    ]
+    grades = {
+        "a": FixGrade(passed=True, score=1.0, fail_to_pass_passed=1, pass_to_pass_passed=1),
+        "b": FixGrade(passed=False, score=0.5, fail_to_pass_passed=1, pass_to_pass_passed=0),
+        "c": FixGrade(passed=False, score=0.0, fail_to_pass_passed=0, pass_to_pass_passed=0),
+    }
+
+    report = reports.fix_report(cases, grades)
+
+    assert (report.overall.cases, report.overall.passed, report.overall.mean_score) == (3, pytest.approx(1 / 3), 0.5)
+    assert report.by_tag["B3"].passed == 0.5 and report.by_tag["untagged"].cases == 1
+    assert set(report.by_author) == {"human", "untagged"} and report.by_construction["code-mapping"].cases == 1
+
+
+def test_review_report_macro_averages_overall_defects_and_criteria():
+    def grade(recall, precision, defect=None, criterion=None):
+        score = rv.Score(correct=recall == 1.0, recall=recall, precision=precision)
+        return rv.Grade(
+            score=rv.CaseScore(case_id="x", overall=score, defects=defect, by_criterion=criterion or {}),
+            match=rv.MatchResult(raised=[], matches={}),
+        )
+
+    full = rv.Score(correct=True, recall=1.0, precision=1.0)
+    grades = [grade(1.0, 1.0, defect=full, criterion={"Naming clarity": full}), grade(0.0, 0.0), grade(None, 0.5)]
+
+    report = reports.review_report(grades)
+
+    assert report.overall.recall == 0.5 and report.overall.precision == 0.5 and report.overall.cases == 3
+    assert report.defects.cases == 1 and report.by_criterion["Naming clarity"].correct_rate == 1.0
+
+
+def test_address_report_keeps_push_back_apart():
+    def case(case_id, push_back=False):
+        return ar.AddressCase.model_construct(case_id=case_id, push_back=push_back)
+
+    def res(rsr, correct, by=None):
+        return ar.Resolution(rsr=rsr, correct=correct, destructive=False, resolved_comments=[], by_criterion=by or {})
+
+    grades = {
+        "a": ar.AddressGrade(solved=True, resolution=res(1.0, True, {"C1": (1.0, True)})),
+        "b": ar.AddressGrade(solved=False, resolution=res(1.0, True, {"C1": (0.5, False)})),
+        "p": ar.AddressGrade(solved=True, push_back=True),
+    }
+
+    report = reports.address_report([case("a"), case("b"), case("p", push_back=True)], grades)
+
+    assert (report.overall.cases, report.overall.solved_rate, report.overall.correct_rate) == (2, 0.5, 1.0)
+    assert report.by_criterion["C1"].mean_rsr == 0.75 and report.by_criterion["C1"].correct_rate == 0.5
+    assert report.push_back.cases == 1 and report.push_back.passed == 1.0
+
+
+def test_online_report_counts_screened_linked_comments_in_used_rounds():
+    def comment(author_type, severity, acted, criterion="Naming clarity"):
+        feedback = Feedback(
+            id="x",
+            kind="inline",
+            author=Author(login="a", type=author_type),
+            body="b",
+            created_at=CUTOFF,
+            anchor_sha="h",
+            severity=severity,
+        )
+        link = Link(status="resolved" if acted else "not resolved", commits=["c"] if acted else [])
+        return LabeledComment(feedback=feedback, actionable=True, criterion=criterion, link=link)
+
+    used = ReviewRound(
+        index=0,
+        head_sha="h",
+        commits=["h"],
+        later_commits=[],
+        comments=[
+            comment(AuthorType.STRANDLY, "important", True),
+            comment(AuthorType.STRANDLY, "suggestion", False),
+            comment(AuthorType.STRANDLY, None, True),
+            comment(AuthorType.HUMAN, None, True),
+            comment(AuthorType.HUMAN, None, True, criterion=None),
+        ],
+    )
+    skipped = used.model_copy(update={"skipped": "diff over 1000 lines"})
+    labels = ReviewLabels(
+        repo="o/r", pr=1, title="t", author=Author(login="a"), merged_at=CUTOFF, rounds=[used, skipped]
+    )
+
+    report = reports.online_report([labels])
+
+    assert (report.strandly.actionable, report.strandly.acted_on) == (3, 2)
+    assert report.strandly_by_severity["suggestion"].rate == 0.0 and "unlabeled" in report.strandly_by_severity
+    assert (report.human.actionable, report.human.rate) == (1, 1.0)
+
+
+def test_by_split_groups_items():
+    assert reports.by_split([1, 2, 3], lambda n: "test" if n == 2 else "train") == {"test": [2], "train": [1, 3]}

@@ -57,7 +57,9 @@ def _tag(author: Author, body: str) -> None:
 
 
 def _link_related(records: list[PullRequestRecord]) -> None:
-    """PRs are related when they close the same issue, or one references the other by number or URL."""
+    """PRs are related when they close the same issue, or one references the other by number or URL and the
+    two change a file in common. The shared file keeps a PR that only lists others (a changelog, a list of
+    earlier workflow changes) from chaining unrelated PRs together (Kiro's rule)."""
     related: dict[tuple[str, int], set[int]] = defaultdict(set)
 
     by_issue: dict[tuple[str, int], list[PullRequestRecord]] = defaultdict(list)
@@ -70,14 +72,14 @@ def _link_related(records: list[PullRequestRecord]) -> None:
                 if a is not b and a.repo == b.repo:
                     related[(a.repo, a.number)].add(b.number)
 
-    numbers_by_repo: dict[str, set[int]] = defaultdict(set)
+    by_number = {(r.repo, r.number): r for r in records}
     for record in records:
-        numbers_by_repo[record.repo].add(record.number)
-    for record in records:
-        mentioned = {int(n) for n in _PR_REFERENCE.findall(f"{record.title}\n{record.body}")}
-        for number in mentioned & numbers_by_repo[record.repo] - {record.number}:
-            related[(record.repo, record.number)].add(number)
-            related[(record.repo, number)].add(record.number)
+        mentioned = {int(n) for n in _PR_REFERENCE.findall(f"{record.title}\n{record.body}")} - {record.number}
+        for number in mentioned:
+            other = by_number.get((record.repo, number))
+            if other is not None and set(record.files) & set(other.files):
+                related[(record.repo, record.number)].add(number)
+                related[(record.repo, number)].add(record.number)
 
     for record in records:
         record.related_prs = sorted(related[(record.repo, record.number)])

@@ -330,6 +330,20 @@ Not done yet:
 1. Date split, Strandly PRs to training, related PRs together, memorization check.
 2. Reports per section 3, row 21.
 
+Status: code done; the split runs on real data, the memorization check and reports are tested with fakes only. Run `split --store DIR --cutoff YYYY-MM-DD --out FILE`.
+
+- **Split (`splits.py`, Decisions: train/test split, Strandly PRs):** a PR is on the test side when it merged after the evaluated model's training cutoff and Strandly didn't write it. Related PRs form groups (connected through the tagger's `related_prs`), and a group goes to test only if every PR in it could; otherwise every PR in it goes to training, with the reason naming the PR that held it back. A case is on the test side only if its PR is, it passes its own gate (`FixCase.test_set_eligible` for fix cases), and a memorization check ran and found no strong contamination (`case_split`); a case with no check yet stays in training.
+- **Related PRs (tagger change):** a PR that names another by number or URL is related to it only if the two change a file in common. Without that, one PR that listed earlier workflow PRs (evals #745 naming #473, #499, #651, #670, #688) chained 9 PRs, including a dependabot bump, into one group. On the 100 mined PRs, groups went from 14 (largest 9) to 12 (largest 5). This is Kiro's rule; no source covers it. Closing the same issue still relates PRs with no file check.
+- **Memorization check (row 1, OpenAI's SWE-bench Verified audit):** OpenAI had GPT-5 probe each target model for 15 adaptive turns with the task's ID, description, gold patch and tests, a judge rated contamination from none to strong, and strong cases were reviewed by hand. This is a smaller, fixed version (Kiro's): two probes (the PR's repo, number and title; then the first 300 characters of the statement), the model under test answers without seeing the gold answer, and a judge given the gold answer rates none, weak or strong by the task-specific detail the answer has that the probe didn't give. A strong rating takes the case off the test side; strong cases should get a manual look, as in OpenAI's audit. `gold` is the source patch, the reference comments or the developer's fix, depending on the case type.
+- **Reports (`reports.py`, component 21):** fix pass rate and mean partial-credit score by tag, author type and construction (pre-merge or a Change2Task level); review CorrectRate, recall, strict and judge-checked precision, overall, defects only and by criterion; address-review solved rate, CorrectRate and mean RSR, by criterion, with push-back cases on their own; online acted-on rates for Strandly by its severity label, with humans' rate next to it. `by_split` groups cases so each report is made once for the test set and once for training.
+
+Run on the 100 mined PRs with a 2026-12-10 cutoff (an example; the real cutoff depends on the model under test): evals 7 test and 43 train, harness-sdk 23 test and 27 train. Reasons for training: 42 merged on or before the cutoff, 25 written by Strandly, 3 held back by a related Strandly PR.
+
+Not done yet:
+- **The cutoff:** set it from the evaluated model's documented training cutoff.
+- **Live memorization checks:** need Bedrock credentials, the model under test and a judge model.
+- **Filled reports:** need graded runs, so an agent harness and the judges first.
+
 ## 6. Open questions for the build
 
 1. **Where the code lives.** A new subpackage in `strands_evals` (for example under `experimental/`), or a separate package or repo that depends on `strands_evals`. The pipeline needs Docker and GitHub access, which the core library doesn't.

@@ -5,6 +5,7 @@ import json
 import logging
 import sys
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -40,6 +41,7 @@ from .review_cases import (
     load_crjudgebench,
 )
 from .review_comments import Labelers, ReviewLabels, acted_on_by_severity, label_record
+from .splits import assign_splits
 from .statements import generate_statement
 from .store import load_records, save_records
 from .tagger import tag_records
@@ -131,6 +133,14 @@ def main(argv: list[str] | None = None) -> int:
     address.add_argument(
         "--runtime", help="docker-compatible CLI; with it, the linked commits' tests are validated as resolution tests"
     )
+    split = commands.add_parser(
+        "split", help="assign each mined PR to the held-out test set or training, keeping related PRs together"
+    )
+    split.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
+    split.add_argument(
+        "--cutoff", required=True, help="the evaluated model's training cutoff, e.g. 2026-06-30; later merges are test"
+    )
+    split.add_argument("--out", type=Path, required=True, help="JSON file for one decision per PR")
     judge = commands.add_parser(
         "judge-check",
         help="measure the right-or-wrong judge on CRJudgeBench rows or on wrong copies of review cases' comments",
@@ -157,6 +167,8 @@ def main(argv: list[str] | None = None) -> int:
         return _address_cases(args)
     if args.command == "judge-check":
         return _judge_check(args)
+    if args.command == "split":
+        return _split(args)
     new = mine_merged_prs(GitHubClient(), args.repo, args.limit, path_prefix=args.path_prefix)
 
     # Retag the whole store so related PRs are linked across runs.
@@ -309,6 +321,23 @@ def _checklist(call: StructuredCall, case: AddressCase, tree: Path) -> list[Requ
 
 def _derive(call: StructuredCall, case: ReviewCase, tree: Path) -> list[Issue]:
     return run_async(lambda: derive_issues(call, case, tree))
+
+
+def _split(args: argparse.Namespace) -> int:
+    cutoff = datetime.fromisoformat(args.cutoff)
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=timezone.utc)
+    decisions = assign_splits(load_records(args.store), cutoff)
+    rows = [d.model_dump() for _, d in sorted(decisions.items())]
+    args.out.write_text(json.dumps(rows, indent=2))
+    counts = Counter((d.repo, d.split) for d in decisions.values())
+    reasons = Counter(
+        d.reason.split(":")[0] if d.reason.startswith("related") else d.reason for d in decisions.values()
+    )
+    sys.stdout.write(
+        f"saved {len(rows)} decisions in {args.out}\nby repo and split: {dict(counts)}\nreasons: {dict(reasons)}\n"
+    )
+    return 0
 
 
 def _judge_check(args: argparse.Namespace) -> int:

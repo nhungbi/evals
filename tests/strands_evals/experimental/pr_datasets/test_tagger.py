@@ -74,13 +74,14 @@ def test_prs_closing_the_same_issue_are_related():
     assert (a.related_prs, b.related_prs, c.related_prs) == ([2], [1], [])
 
 
-def test_a_reference_by_number_or_url_relates_both_ways():
-    a = _record(1, body="Follow-up to #2 and https://github.com/strands-agents/evals/pull/3")
-    b, c = _record(2), _record(3)
+def test_a_reference_relates_both_ways_when_the_prs_share_a_file():
+    a = _record(1, body="Follow-up to #2 and https://github.com/strands-agents/evals/pull/3; also lists #4")
+    b, c, d = _record(2), _record(3), _record(4)
+    a.files, b.files, c.files, d.files = ["x.py", "y.py"], ["x.py"], ["y.py", "z.py"], ["w.py"]
 
-    tag_records([a, b, c])
+    tag_records([a, b, c, d])
 
-    assert (a.related_prs, b.related_prs, c.related_prs) == ([2, 3], [1], [1])
+    assert (a.related_prs, b.related_prs, c.related_prs, d.related_prs) == ([2, 3], [1], [1], [])
 
 
 def test_references_ignore_unmined_numbers_self_and_other_repos():
