@@ -1,17 +1,9 @@
 """Train/test split and the memorization check (plan Phase 9).
 
-- **Split (Decisions: train/test split, Strandly PRs):** the held-out test set is PRs merged after the
-  evaluated model's training cutoff; older PRs go to training (SWE-bench-Live). Strandly-written PRs
-  are training only. Related PRs (the tagger's ``related_prs``: same closing issue, or one names the
-  other) stay on one side: a group goes to test only if every PR in it could. Each case type adds its
-  own gate: a fix case also needs ``FixCase.test_set_eligible``.
-- **Memorization check (row 1, OpenAI's SWE-bench Verified audit):** OpenAI had GPT-5 probe each target
-  model for 15 adaptive turns with the task's ID, description, gold patch and tests, and a judge rated
-  each answer from none to strong contamination; strong ones were checked by hand. This is a smaller
-  version (Kiro's): fixed probes (the PR's repo, number and title; then the start of the statement),
-  the model under test answers, and a judge given the gold answer rates the severity by how much
-  task-specific detail the answer has that the probe didn't give. A case with a strong rating leaves
-  the test set and is marked for a manual look.
+PRs merged after the evaluated model's training cutoff and not written by Strandly go to the test set;
+related PRs (``tagger``: same closing issue, or one names the other and they share a file) stay on one
+side. The memorization check is a smaller, fixed version of OpenAI's SWE-bench Verified probing; plan.md
+Phase 9 describes both.
 """
 
 from collections import defaultdict

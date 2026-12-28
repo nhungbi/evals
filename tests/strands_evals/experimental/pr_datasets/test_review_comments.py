@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from strands.decisions import DecisionMetadata, DecisionModel, DecisionResult, Uncertain
 
+from strands_evals.experimental.pr_datasets import reports
 from strands_evals.experimental.pr_datasets import review_comments as rc
 from strands_evals.experimental.pr_datasets.records import (
     Author,
@@ -230,7 +231,9 @@ def test_label_record_screens_classifies_links_and_checks_strandly(pr_clone, mon
     assert len(screener.calls) == 3 and len(classifier.calls) == 2 and len(linker.calls) == 2
     state = linker.calls[0][0]
     assert "if x is None" in state and "UNRELATED" not in state
-    assert rc.acted_on_by_severity([labels]) == {"important": (1, 1)}
+    online = reports.online_report([labels])
+    assert {k: (v.acted_on, v.actionable) for k, v in online.strandly_by_severity.items()} == {"important": (1, 1)}
+    assert online.strandly_compliance.comments == 1 and online.strandly_compliance.mean_fix_lines == 2
 
 
 def test_uncertain_screener_answer_is_not_actionable(pr_clone, monkeypatch):

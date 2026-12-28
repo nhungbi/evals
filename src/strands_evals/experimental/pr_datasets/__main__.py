@@ -24,7 +24,8 @@ from .fix_cases import (
 from .github import GitHubClient
 from .judges import llm_judge
 from .miner import mine_merged_prs
-from .records import AuthorType, PullRequestRecord
+from .records import PullRequestRecord
+from .reports import author_label, online_report
 from .review_cases import (
     Issue,
     ReviewCase,
@@ -39,7 +40,7 @@ from .review_cases import (
     example_tree,
     load_crjudgebench,
 )
-from .review_comments import Labelers, ReviewLabels, acted_on_by_severity, label_record
+from .review_comments import Labelers, ReviewLabels, label_record
 from .splits import assign_splits, parse_cutoff
 from .statements import generate_statement
 from .store import load_records, save_records
@@ -51,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     mine = commands.add_parser("mine", help="fetch merged PRs, tag them, and save one JSON file per PR")
     mine.add_argument("--repo", required=True, help="owner/name, e.g. strands-agents/evals")
-    mine.add_argument("--limit", type=int, default=50)
+    mine.add_argument("--limit", type=_positive, default=50)
     mine.add_argument("--path-prefix", help="keep only PRs that change a file under this path")
     mine.add_argument("--out", type=Path, required=True, help="directory to save records in")
 
@@ -60,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     check.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
     check.add_argument("--repo", required=True)
-    check.add_argument("--limit", type=int, default=10, help="newest N PRs by merge date")
+    check.add_argument("--limit", type=_positive, default=10, help="newest N PRs by merge date")
     check.add_argument("--work", type=Path, required=True, help="directory for clones, build contexts and logs")
     check.add_argument("--runtime", default="docker", help="docker-compatible CLI, e.g. docker or finch")
     fix = commands.add_parser(
@@ -68,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     fix.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
     fix.add_argument("--repo", required=True)
-    fix.add_argument("--limit", type=int, default=10, help="newest N PRs by merge date")
+    fix.add_argument("--limit", type=_positive, default=10, help="newest N PRs by merge date")
     fix.add_argument("--work", type=Path, required=True, help="directory for clones, build contexts and logs")
     fix.add_argument("--out", type=Path, required=True, help="directory to save cases in, one JSON file each")
     fix.add_argument("--runtime", default="docker", help="docker-compatible CLI, e.g. docker or finch")
@@ -100,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     review.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
     review.add_argument("--repo", required=True)
-    review.add_argument("--limit", type=int, default=20, help="newest N PRs by merge date")
+    review.add_argument("--limit", type=_positive, default=20, help="newest N PRs by merge date")
     review.add_argument("--work", type=Path, required=True, help="directory for clones")
     review.add_argument("--out", type=Path, required=True, help="directory to save one JSON file per PR in")
     review.add_argument(
@@ -137,7 +138,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     split.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
     split.add_argument(
-        "--cutoff", required=True, help="the evaluated model's training cutoff, e.g. 2026-06-30; later merges are test"
+        "--cutoff",
+        required=True,
+        type=parse_cutoff,
+        help="the evaluated model's training cutoff, e.g. 2026-06-30; later merges are test",
     )
     split.add_argument("--out", type=Path, required=True, help="JSON file for one decision per PR")
     judge = commands.add_parser(
@@ -149,25 +153,32 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument("--cases", type=Path, help="directory `review-cases` wrote")
     judge.add_argument("--model", required=True, help="Bedrock model ID for the judge")
     judge.add_argument("--work", type=Path, required=True, help="directory for clones and checkouts")
-    judge.add_argument("--limit", type=int, help="first N examples only")
+    judge.add_argument("--limit", type=_positive, help="first N examples only")
     judge.add_argument("--out", type=Path, required=True, help="JSON file for the summary and each verdict")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    if args.command == "env-check":
-        return _env_check(args)
-    if args.command == "fix-cases":
-        return _fix_cases(args)
-    if args.command == "review-labels":
-        return _review_labels(args)
-    if args.command == "review-cases":
-        return _review_cases(args)
-    if args.command == "address-cases":
-        return _address_cases(args)
-    if args.command == "judge-check":
-        return _judge_check(args)
-    if args.command == "split":
-        return _split(args)
+    commands_by_name = {
+        "mine": _mine,
+        "env-check": _env_check,
+        "fix-cases": _fix_cases,
+        "review-labels": _review_labels,
+        "review-cases": _review_cases,
+        "address-cases": _address_cases,
+        "split": _split,
+        "judge-check": _judge_check,
+    }
+    return commands_by_name[args.command](args)
+
+
+def _positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return value
+
+
+def _mine(args: argparse.Namespace) -> int:
     new = mine_merged_prs(GitHubClient(), args.repo, args.limit, path_prefix=args.path_prefix)
 
     # Retag the whole store so related PRs are linked across runs.
@@ -336,13 +347,16 @@ def _derive(call: StructuredCall, case: ReviewCase, tree: Path) -> list[Issue]:
 
 
 def _split(args: argparse.Namespace) -> int:
-    cutoff = parse_cutoff(args.cutoff)
-    decisions = assign_splits(load_records(args.store), cutoff)
+    records = load_records(args.store)
+    if not records:
+        sys.stderr.write(f"no records in {args.store}; run `mine` first\n")
+        return 1
+    decisions = assign_splits(records, args.cutoff)
     rows = [d.model_dump() for _, d in sorted(decisions.items())]
     args.out.write_text(json.dumps(rows, indent=2))
     counts = Counter((d.repo, d.split) for d in decisions.values())
     reasons = Counter(
-        d.reason.split(":")[0] if d.reason.startswith("related") else d.reason for d in decisions.values()
+        "held back by a related PR" if d.reason.startswith("related") else d.reason for d in decisions.values()
     )
     sys.stdout.write(
         f"saved {len(rows)} decisions in {args.out}\nby repo and split: {dict(counts)}\nreasons: {dict(reasons)}\n"
@@ -381,8 +395,8 @@ def _review_summary(results: list[ReviewLabels], out: Path, labeled: bool) -> st
     rounds = [r for labels in results for r in labels.rounds]
     skipped = Counter(r.skipped for r in rounds if r.skipped)
     comments = [c for r in rounds if not r.skipped for c in r.comments]
-    by_type: Counter[str] = Counter(_type(c.feedback.author.type) for c in comments)
-    kept: Counter[str] = Counter(_type(c.feedback.author.type) for c in comments if c.kept)
+    by_type: Counter[str] = Counter(author_label(c.feedback.author.type) for c in comments)
+    kept: Counter[str] = Counter(author_label(c.feedback.author.type) for c in comments if c.kept)
     drops: Counter[str] = Counter(c.dropped for c in comments if c.dropped)
     lines = [
         f"saved {len(results)} PRs in {out}: {len(rounds)} review rounds, {len(rounds) - sum(skipped.values())} used",
@@ -392,8 +406,11 @@ def _review_summary(results: list[ReviewLabels], out: Path, labeled: bool) -> st
         f"dropped: {dict(drops)}",
     ]
     if labeled:
-        severity = acted_on_by_severity(results)
+        online = online_report(results)
+        severity = {k: (v.acted_on, v.actionable) for k, v in online.strandly_by_severity.items()}
         lines.append(f"Strandly acted on / actionable by severity: {severity}")
+        if online.strandly_compliance:
+            lines.append(f"Strandly compliance: {online.strandly_compliance.model_dump()}")
     return "\n".join(lines) + "\n"
 
 
@@ -407,21 +424,17 @@ def _summary(records: list[PullRequestRecord], out: Path) -> str:
         return f"no merged PRs matched; nothing new saved in {out}\n"
     comments: Counter[str] = Counter()
     for r in records:
-        comments.update(_type(c.author.type) for c in r.review_comments)
-        comments.update(_type(c.author.type) for c in r.issue_comments)
-        comments.update(_type(v.author.type) for v in r.reviews if v.body.strip())
+        comments.update(author_label(c.author.type) for c in r.review_comments)
+        comments.update(author_label(c.author.type) for c in r.issue_comments)
+        comments.update(author_label(v.author.type) for v in r.reviews if v.body.strip())
     lines = [
         f"saved {len(records)} PRs from {records[0].repo} in {out}",
-        f"PR authors: {dict(Counter(_type(r.author.type) for r in records))}",
+        f"PR authors: {dict(Counter(author_label(r.author.type) for r in records))}",
         f"comment authors: {dict(comments)}",
         f"PRs with a linked issue: {sum(1 for r in records if r.linked_issues)}",
         f"PRs with truncated lists: {sum(1 for r in records if r.truncated)}",
     ]
     return "\n".join(lines) + "\n"
-
-
-def _type(author_type: AuthorType | None) -> str:
-    return author_type.value if author_type else "untagged"
 
 
 if __name__ == "__main__":

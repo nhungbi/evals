@@ -30,8 +30,8 @@ import asyncio
 import logging
 import re
 import subprocess
-from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -674,26 +674,6 @@ def _kept_share(clone: Path, sha: str, added: dict[str, list[str]]) -> float | N
         total += len(lines)
         kept += sum(line in present for line in lines)
     return round(kept / total, 3) if total else None
-
-
-def acted_on_by_severity(labels: Iterable[ReviewLabels]) -> dict[str, tuple[int, int]]:
-    """Strandly's kept-and-linked comments by its severity label: ``label -> (acted on, screened actionable)``.
-
-    A rate that stays flat across severities hints at blind compliance (Martian's planned check).
-    """
-    acted: Counter[str] = Counter()
-    total: Counter[str] = Counter()
-    for record in labels:
-        for round_ in record.rounds:
-            if round_.skipped:
-                continue
-            for c in round_.comments:
-                if c.feedback.author.type != AuthorType.STRANDLY or not c.actionable or c.link is None:
-                    continue
-                label = c.feedback.severity or "unlabeled"
-                total[label] += 1
-                acted[label] += c.link.acted_on
-    return {label: (acted[label], total[label]) for label in total}
 
 
 # --- Putting it together ----------------------------------------------------------------------

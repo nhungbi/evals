@@ -37,7 +37,7 @@ def _pr(number: int, files: list[str], **overrides: Any) -> dict[str, Any]:
         "reviews": _conn([]),
         "reviewThreads": _conn([]),
         "comments": _conn([]),
-        "closingIssuesReferences": {"nodes": []},
+        "closingIssuesReferences": _conn([]),
     }
     node.update(overrides)
     return node
@@ -139,7 +139,7 @@ def test_linked_issues_keep_their_repo():
         "createdAt": "2026-11-30T00:00:00Z",
         "repository": {"nameWithOwner": "strands-agents/evals"},
     }
-    node = _pr(1, ["a.py"], closingIssuesReferences={"nodes": [issue]})
+    node = _pr(1, ["a.py"], closingIssuesReferences=_conn([issue]))
 
     record = mine_merged_prs(FakeClient([[node]]), "strands-agents/evals", limit=1)[0]
 
@@ -153,3 +153,19 @@ def test_a_commit_with_no_author_does_not_stop_the_run():
     record = mine_merged_prs(FakeClient([[node]]), "strands-agents/evals", limit=1)[0]
 
     assert record.commits[0].author_login is None
+
+
+def test_path_prefix_keeps_a_pr_whose_file_list_was_cut_off():
+    cut = _pr(1, ["strands-ts/a.ts"])
+    cut["files"] = _conn([{"path": "strands-ts/a.ts"}], more=True)
+    outside = _pr(2, ["strands-ts/b.ts"])
+
+    records = mine_merged_prs(FakeClient([[cut, outside]]), "strands-agents/evals", limit=5, path_prefix="strands-py/")
+
+    assert [r.number for r in records] == [1] and records[0].truncated == ["files"]
+
+
+def test_linked_issue_truncation_is_recorded():
+    node = _pr(1, ["a.py"], closingIssuesReferences=_conn([], more=True))
+    record = mine_merged_prs(FakeClient([[node]]), "strands-agents/evals", limit=1)[0]
+    assert record.truncated == ["closingIssuesReferences"]

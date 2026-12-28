@@ -19,7 +19,7 @@ from .address_review import AddressCase, AddressGrade
 from .fix_cases import FixCase, FixGrade
 from .records import AuthorType
 from .review_cases import Grade, Score, Summary, summarize
-from .review_comments import ReviewLabels
+from .review_comments import Compliance, ReviewLabels
 from .splits import Split
 
 K = TypeVar("K")
@@ -57,7 +57,7 @@ def fix_report(cases: Sequence[FixCase], grades: Mapping[str, FixGrade]) -> FixR
     return FixReport(
         overall=rate(graded),
         by_tag={k: rate(v) for k, v in sorted(by_tag.items())},
-        by_author={k: rate(v) for k, v in _group(graded, lambda i: _author(i[0].pr_author_type)).items()},
+        by_author={k: rate(v) for k, v in _group(graded, lambda i: author_label(i[0].pr_author_type)).items()},
         by_construction={k: rate(v) for k, v in _group(graded, lambda i: i[0].construction).items()},
     )
 
@@ -135,22 +135,38 @@ class ActedOn(BaseModel):
         return self.acted_on / self.actionable if self.actionable else None
 
 
+class ComplianceSummary(BaseModel):
+    """Means over acted-on Strandly comments of the plan's compliance measures (``review_comments.Compliance``)."""
+
+    comments: int
+    mean_fix_lines: float
+    mean_kept_at_merge: float | None
+    mean_kept_on_main: float | None
+
+
 class OnlineReport(BaseModel):
+    """A flat Strandly acted-on rate across severities hints at blind compliance (Martian's planned check)."""
+
     strandly: ActedOn
     strandly_by_severity: dict[str, ActedOn] = Field(default_factory=dict)
     human: ActedOn
+    strandly_compliance: ComplianceSummary | None = None
 
 
 def online_report(labels: Iterable[ReviewLabels]) -> OnlineReport:
-    """Acted-on rates over screened, labeled and linked comments in used rounds."""
+    """Acted-on rates over comments in used rounds that were screened actionable, fit a criterion and went
+    to the linker (actionable comments that fit no criterion are dropped before linking, so not counted)."""
     counts: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    compliance: list[Compliance] = []
     for record in labels:
         for round_ in record.rounds:
             if round_.skipped:
                 continue
             for c in round_.comments:
-                if not c.actionable or c.criterion is None or c.link is None:
+                if not c.actionable or c.link is None:
                     continue
+                if c.compliance is not None:
+                    compliance.append(c.compliance)
                 keys = ["human"]
                 if c.feedback.author.type == AuthorType.STRANDLY:
                     keys = ["strandly", f"strandly:{c.feedback.severity or 'unlabeled'}"]
@@ -167,6 +183,20 @@ def online_report(labels: Iterable[ReviewLabels]) -> OnlineReport:
         strandly=acted("strandly"),
         strandly_by_severity={s: acted(f"strandly:{s}") for s in severities},
         human=acted("human"),
+        strandly_compliance=_compliance(compliance),
+    )
+
+
+def _compliance(items: Sequence[Compliance]) -> ComplianceSummary | None:
+    if not items:
+        return None
+    merge = [c.kept_at_merge for c in items if c.kept_at_merge is not None]
+    main = [c.kept_on_main for c in items if c.kept_on_main is not None]
+    return ComplianceSummary(
+        comments=len(items),
+        mean_fix_lines=sum(c.fix_lines for c in items) / len(items),
+        mean_kept_at_merge=sum(merge) / len(merge) if merge else None,
+        mean_kept_on_main=sum(main) / len(main) if main else None,
     )
 
 
@@ -185,5 +215,5 @@ def _group(items: Iterable[K], key: Callable[[K], str]) -> dict[str, list[K]]:
     return dict(sorted(grouped.items()))
 
 
-def _author(author_type: AuthorType | None) -> str:
+def author_label(author_type: AuthorType | None) -> str:
     return author_type.value if author_type else "untagged"

@@ -55,6 +55,7 @@ query($owner: String!, $name: String!, $first: Int!, $after: String) {{
           nodes {{ id {_AUTHOR} authorAssociation body createdAt }}
         }}
         closingIssuesReferences(first: 10) {{
+          pageInfo {{ hasNextPage }}
           nodes {{ number title body url createdAt repository {{ nameWithOwner }} }}
         }}
       }}
@@ -93,7 +94,12 @@ def mine_merged_prs(
         page = repository["pullRequests"]
         for node in page["nodes"]:
             record = _to_record(repository["nameWithOwner"], node)
-            if path_prefix and not any(path.startswith(path_prefix) for path in record.files):
+            # A PR whose file list was cut off may change the prefix past the cut, so it is kept.
+            if (
+                path_prefix
+                and "files" not in record.truncated
+                and not any(p.startswith(path_prefix) for p in record.files)
+            ):
                 continue
             if record.truncated:
                 logger.warning(
@@ -114,7 +120,7 @@ def mine_merged_prs(
 def _to_record(repo: str, node: dict[str, Any]) -> PullRequestRecord:
     truncated = [
         key
-        for key in ("files", "commits", "reviews", "reviewThreads", "comments")
+        for key in ("files", "commits", "reviews", "reviewThreads", "comments", "closingIssuesReferences")
         if node[key]["pageInfo"]["hasNextPage"]
     ]
     review_comments: list[ReviewComment] = []

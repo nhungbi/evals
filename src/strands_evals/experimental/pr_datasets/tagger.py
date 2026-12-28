@@ -23,7 +23,7 @@ account posted was a Strandly review or reply, so its messages count as Strandly
 they start with one of these.
 """
 
-_PR_REFERENCE = re.compile(r"(?:(?<![\w/])#|/pull/)(\d+)\b")
+_PR_REFERENCE = re.compile(r"(?<![\w/&])#(\d+)\b|github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b", re.IGNORECASE)
 
 
 def classify_author(login: str | None, body: str = "") -> AuthorType:
@@ -42,7 +42,10 @@ def classify_author(login: str | None, body: str = "") -> AuthorType:
 def tag_records(records: list[PullRequestRecord]) -> None:
     """Set ``Author.type`` everywhere and fill ``related_prs``, in place."""
     for record in records:
-        _tag(record.author, record.body)
+        # The body rule splits github-actions[bot] comments; a PR it opens is a workflow's, not Strandly's.
+        record.author.type = classify_author(record.author.login)
+        if record.author.type == AuthorType.STRANDLY and record.author.login == ACTIONS_BOT:
+            record.author.type = AuthorType.OTHER_BOT
         for review in record.reviews:
             _tag(review.author, review.body)
         for comment in record.review_comments:
@@ -74,7 +77,11 @@ def _link_related(records: list[PullRequestRecord]) -> None:
 
     by_number = {(r.repo, r.number): r for r in records}
     for record in records:
-        mentioned = {int(n) for n in _PR_REFERENCE.findall(f"{record.title}\n{record.body}")} - {record.number}
+        mentioned = {
+            int(short or number)
+            for short, other_repo, number in _PR_REFERENCE.findall(f"{record.title}\n{record.body}")
+            if short or other_repo.lower() == record.repo.lower()
+        } - {record.number}
         for number in mentioned:
             other = by_number.get((record.repo, number))
             if other is not None and set(record.files) & set(other.files):

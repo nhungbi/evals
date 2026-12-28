@@ -92,3 +92,20 @@ def test_references_ignore_unmined_numbers_self_and_other_repos():
     tag_records([a, b, c])
 
     assert (a.related_prs, b.related_prs, c.related_prs) == ([], [], [])
+
+
+def test_a_url_to_another_repos_pr_relates_nothing():
+    a = _record(1, body="Needs https://github.com/strands-agents/telemetry-service/pull/2 first")
+    b = _record(2)
+    a.files = b.files = ["x.py"]
+
+    tag_records([a, b])
+
+    assert (a.related_prs, b.related_prs) == ([], [])
+
+
+def test_a_pr_opened_by_github_actions_is_not_strandly():
+    record = _record(1, body="Bump version to 1.2.3")
+    record.author = Author(login="github-actions[bot]")
+    tag_records([record])
+    assert record.author.type == AuthorType.OTHER_BOT

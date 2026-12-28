@@ -12,7 +12,8 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 GRAPHQL_URL = "https://api.github.com/graphql"
-_RETRY_STATUSES = {502, 503, 504}
+_RETRY_STATUSES = {429, 502, 503, 504}
+"""Also retried: a 403 with ``Retry-After``, GitHub's secondary rate limit."""
 
 
 class GitHubError(RuntimeError):
@@ -52,9 +53,17 @@ class GitHubClient:
                     body = json.loads(response.read())
                 break
             except urllib.error.HTTPError as e:
-                if e.code not in _RETRY_STATUSES or attempt >= self._max_attempts:
+                rate_limited = e.code == 403 and e.headers is not None and e.headers.get("Retry-After")
+                if (e.code not in _RETRY_STATUSES and not rate_limited) or attempt >= self._max_attempts:
                     raise GitHubError(f"GitHub returned HTTP {e.code}") from e
                 logger.warning("status=<%d>, attempt=<%d> | retrying github request", e.code, attempt)
+                retry_after = e.headers.get("Retry-After") if e.headers else None
+                time.sleep(int(retry_after) if retry_after and retry_after.isdigit() else 2**attempt)
+                attempt += 1
+            except (urllib.error.URLError, TimeoutError) as e:
+                if attempt >= self._max_attempts:
+                    raise GitHubError(f"GitHub request failed: {e}") from e
+                logger.warning("error=<%s>, attempt=<%d> | retrying github request", e, attempt)
                 time.sleep(2**attempt)
                 attempt += 1
         if body.get("errors"):

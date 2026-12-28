@@ -184,7 +184,8 @@ def test_online_report_counts_screened_linked_comments_in_used_rounds():
             severity=severity,
         )
         link = Link(status="resolved" if acted else "not resolved", commits=["c"] if acted else [])
-        return LabeledComment(feedback=feedback, actionable=True, criterion=criterion, link=link)
+        # A comment that fits no criterion is dropped before linking, so it has no link.
+        return LabeledComment(feedback=feedback, actionable=True, criterion=criterion, link=link if criterion else None)
 
     used = ReviewRound(
         index=0,
