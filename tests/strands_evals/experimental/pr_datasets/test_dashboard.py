@@ -72,7 +72,9 @@ def test_dashboard_shows_each_step_and_escapes_pr_text(tmp_path):
     )
 
     page = out.read_text()
-    assert count == 2 and page.count("</script>") == 2, "PR text can't close the data element"
+    assert count == 2 and page.count("</script>") == 3, "PR text can't close the data element"
+    assert "__CSS__" not in page and "--brand: #00cc60" in page, "styled by the strands-evals UI's ui.css"
+    assert '<div class="brand"' in page and 'class="theme-toggle"' in page
     rows = {r["number"]: r for r in _data(page)["rows"]}
     steps = {s["name"]: s for s in rows[1]["steps"]}
     assert steps["Fix pre-check"]["status"] == "done"

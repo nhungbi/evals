@@ -2,13 +2,17 @@
 
 ``build_dashboard`` reads the store and whatever step outputs exist (review labels, fix cases, review
 cases, address-review cases) and writes one self-contained HTML file: open it in a browser, no server.
-A step with no output directory shows as "not run". All PR and comment text is put in the page as JSON
-and shown with ``textContent``, so nothing from GitHub is parsed as HTML.
+A step with no output directory shows as "not run". The page uses the strands-evals UI's own
+stylesheet and theme script (``strands_evals/cli/assets``), so it looks like that UI. All PR and
+comment text is put in the page as JSON and shown with ``textContent``, so nothing from GitHub is
+parsed as HTML.
 """
 
 import json
+import re
 from collections import Counter, defaultdict
 from datetime import datetime
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +61,7 @@ def build_dashboard(
     records = load_records(store)
     data = dashboard_data(records, labels, fix_cases, review_cases, address_cases, cutoff)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(_PAGE.replace("__DATA__", _script_json(data)))
+    out.write_text(_page(data))
     return len(records)
 
 
@@ -284,6 +288,27 @@ def _script_json(data: dict[str, Any]) -> str:
     return json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
 
 
+def _page(data: dict[str, Any]) -> str:
+    """The page, styled by the strands-evals UI's own stylesheet, theme script, wordmark and theme toggle."""
+    assets = resources.files("strands_evals.cli").joinpath("assets")
+    ui = assets.joinpath("ui.html").read_text(encoding="utf-8")
+    parts = {
+        "__CSS__": assets.joinpath("ui.css").read_text(encoding="utf-8"),
+        "__THEME__": assets.joinpath("ui-theme.js").read_text(encoding="utf-8"),
+        "__BRAND__": _fragment(ui, r'<div class="brand".*?</svg>\s*</div>', '<div class="brand">Strands</div>'),
+        "__TOGGLE__": _fragment(ui, r'<button class="theme-toggle".*?</button>', ""),
+    }
+    page = _PAGE
+    for marker, text in parts.items():
+        page = page.replace(marker, text)
+    return page.replace("__DATA__", _script_json(data))
+
+
+def _fragment(html: str, pattern: str, fallback: str) -> str:
+    found = re.search(pattern, html, re.S)
+    return found.group(0) if found else fallback
+
+
 _PAGE = """<!doctype html>
 <html lang="en">
 <head>
@@ -293,109 +318,93 @@ _PAGE = """<!doctype html>
       content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <title>PR dataset pipeline</title>
 <style>
-:root { --bg:#fff; --text:#1f2328; --card:#f6f8fa; --border:#d0d7de; --muted:#59636e; --accent:#0969da;
-        --ok:#1a7f37; --warn:#9a6700; --danger:#cf222e; --info:#0969da; --agent:#8250df; }
-@media (prefers-color-scheme: dark) {
-  :root { --bg:#0d1117; --text:#e6edf3; --card:#161b22; --border:#30363d; --muted:#9198a1; --accent:#4493f8;
-          --ok:#3fb950; --warn:#d29922; --danger:#f85149; --info:#4493f8; --agent:#ab7df8; }
+__CSS__
+/* This page only: one column with no sidebar, a wider main, and the step marks. */
+.app { grid-template-columns: minmax(0, 1fr); grid-template-areas: "bar" "main"; }
+main { max-width: none; }
+.bar .name { font: 500 14px var(--mono); letter-spacing: .02em; }
+.ctl select.find { width: auto; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.stat .v.none { color: var(--ink3); font-weight: 400; }
+/* What a step has not reached yet is not a failure, so the bar's remainder is a plain track. */
+.passbar { background: var(--track); }
+td .path { font-weight: 400; }
+.stepbox .vb { display: flex; align-items: flex-start; }
+.stepbox .vb i { margin-top: 7px; }
+.kinds { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 10px; }
+.tag.DecisionModel { color: var(--data); background: color-mix(in srgb, var(--data) 10%, var(--card)); }
+.tag.Agent { color: var(--evals); background: color-mix(in srgb, var(--evals) 10%, var(--card)); }
+.tag.container { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, var(--card)); }
+.tag.to-convert { background: none; outline: 1px dashed currentColor; outline-offset: -1px; }
+.done { color: var(--good); } .partial { color: var(--warn); } .skipped { color: var(--bad); }
+.not-run { color: var(--ink3); }
+.dots { display: flex; gap: 5px; padding-top: 4px; }
+.dots i, .legend i { width: 10px; height: 10px; border-radius: 50%; background: currentColor; display: inline-block; }
+.dots i.not-run, .legend i.not-run { background: none; border: 1.5px dashed var(--line); }
+a.pr { color: var(--ink1); text-decoration: none; border-bottom: 1px dashed var(--line); }
+a.pr:hover { color: var(--accent); border-bottom-color: var(--accent); }
+.stepgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+.stepgrid { margin: 4px 0 14px; }
+.stepbox { background: var(--card); border: 1px solid var(--hair); border-radius: var(--r); padding: 12px 14px; }
+.stepbox h4, .round h5 {
+  margin: 0 0 6px; color: var(--ink3); font: 600 11px var(--mono); letter-spacing: .1em; text-transform: uppercase;
 }
-* { box-sizing: border-box; }
-body { margin:0; font:14px/1.45 ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--text); }
-header { padding:16px 20px 8px; }
-h1 { font-size:18px; margin:0 0 4px; }
-.muted { color:var(--muted); }
-.funnel { display:flex; gap:8px; flex-wrap:wrap; padding:8px 20px; }
-.stage { background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:8px;
-         padding:8px 12px; min-width:150px; }
-.stage b { font-size:18px; display:block; }
-.bar { height:4px; border-radius:2px; background:var(--border); margin-top:6px; overflow:hidden; }
-.bar span { display:block; height:100%; background:var(--accent); }
-.badges { margin-top:6px; }
-.badge { display:inline-block; font-size:10.5px; border:1px solid; border-radius:8px; padding:0 6px;
-         margin:0 3px 2px 0; background:var(--bg); }
-.badge.DecisionModel { color:var(--info); border-color:var(--info); }
-.badge.Agent { color:var(--agent); border-color:var(--agent); }
-.badge.container { color:var(--warn); border-color:var(--warn); }
-.badge.to-convert { border-style:dashed; }
-.models-legend { padding:0 20px; font-size:12px; color:var(--muted); }
-.filters { display:flex; gap:8px; flex-wrap:wrap; padding:8px 20px; align-items:center; }
-select, input { font:inherit; background:var(--bg); color:var(--text); border:1px solid var(--border);
-                border-radius:6px; padding:5px 8px; }
-input[type=search] { min-width:220px; }
-.wrap { padding:0 20px 24px; overflow-x:auto; }
-table { border-collapse:collapse; width:100%; min-width:900px; }
-th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
-td.nowrap { white-space:nowrap; }
-th { font-size:12px; color:var(--muted); font-weight:600; position:sticky; top:0; background:var(--bg); }
-tr.pr { cursor:pointer; }
-tr.pr:hover td { background:var(--card); }
-a { color:var(--accent); text-decoration:none; }
-a:hover { text-decoration:underline; }
-.chip { display:inline-block; font-size:11px; border:1px solid var(--border); border-radius:10px;
-        padding:0 7px; margin:1px 2px 1px 0; color:var(--text); background:var(--bg); }
-.chip.strandly { border-color:var(--info); color:var(--info); }
-.chip.other_bot { border-color:var(--warn); color:var(--warn); }
-.chip.tag { border-color:var(--danger); color:var(--danger); }
-.chip.test { border-color:var(--ok); color:var(--ok); }
-.steps { display:flex; gap:3px; }
-.dot { width:14px; height:14px; border-radius:3px; border:1px solid var(--border); }
-.dot.done { background:var(--ok); border-color:var(--ok); }
-.dot.partial { background:var(--warn); border-color:var(--warn); }
-.dot.skipped { background:var(--danger); border-color:var(--danger); }
-.dot.not-run { background:transparent; border-style:dashed; }
-.legend { display:flex; gap:12px; align-items:center; font-size:12px; color:var(--muted); }
-.legend .dot { display:inline-block; vertical-align:middle; margin-right:4px; }
-tr.detail td { background:var(--card); color:var(--text); }
-.stepgrid { display:grid; grid-template-columns:repeat(auto-fill, minmax(230px, 1fr)); gap:8px; margin:4px 0 10px; }
-.stepbox { border:1px solid var(--border); border-left-width:4px; border-radius:6px; padding:6px 8px;
-           background:var(--bg); color:var(--text); }
-.stepbox.done { border-left-color:var(--ok); } .stepbox.partial { border-left-color:var(--warn); }
-.stepbox.skipped { border-left-color:var(--danger); } .stepbox.not-run { border-left-color:var(--border); }
-.stepbox h4 { margin:0 0 2px; font-size:13px; }
-.stepbox ul { margin:4px 0 0; padding-left:16px; font-size:12px; color:var(--muted); }
-.round { margin:6px 0; }
-.round h5 { margin:6px 0 2px; font-size:12px; }
-.comment { font-size:12px; border-top:1px dashed var(--border); padding:4px 0; }
-.comment .body { white-space:pre-wrap; color:var(--muted); }
+.stepbox ul { margin: 6px 0 0; padding-left: 16px; font-size: 13px; color: var(--ink2); }
+.round { margin: 14px 0 0; }
+.comment { font-size: 13px; border-top: 1px solid var(--hair); padding: 8px 0; }
+.comment .who { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.comment .body { white-space: pre-wrap; color: var(--ink2); margin-top: 4px; }
 </style>
+<script>
+__THEME__
+</script>
 </head>
 <body>
-<header>
-  <h1>PR dataset pipeline</h1>
-  <div class="muted" id="meta"></div>
-</header>
-<div class="funnel" id="funnel"></div>
-<div class="models-legend">
-  <span class="badge DecisionModel">DecisionModel</span>classifies ·
-  <span class="badge DecisionModel to-convert">DecisionModel</span>classifies; the code still runs it as an Agent ·
-  <span class="badge Agent">Agent</span>writes text or uses repo tools ·
-  <span class="badge container">container</span>needs Docker or Finch
+<div class="app">
+  <header class="bar">
+    __BRAND__
+    <span class="name">PR datasets</span>
+    <div class="grow"></div>
+    __TOGGLE__
+  </header>
+  <main>
+    <h2>PR dataset pipeline</h2>
+    <p class="sub" id="meta"></p>
+    <div class="stats" id="funnel"></div>
+    <div class="legend">
+      <span><span class="tag DecisionModel">DecisionModel</span> classifies</span>
+      <span><span class="tag DecisionModel to-convert">DecisionModel</span> classifies; the code still runs it as an
+        Agent</span>
+      <span><span class="tag Agent">Agent</span> writes text or uses repo tools</span>
+      <span><span class="tag container">container</span> needs Docker or Finch</span>
+    </div>
+    <div class="ctl" style="margin-top:24px">
+      <input class="find" type="search" id="f-q" placeholder="Search title, number, tag" aria-label="Search">
+      <select class="find" id="f-repo" aria-label="Repository"></select>
+      <select class="find" id="f-author" aria-label="Author type"></select>
+      <select class="find" id="f-split" aria-label="Split"></select>
+      <select class="find" id="f-step" aria-label="Step"></select>
+      <span class="grow"></span>
+      <span class="legend" style="margin:0">
+        <span class="done"><i></i>done</span><span class="partial"><i></i>partial</span>
+        <span class="skipped"><i></i>stopped</span><span><i class="not-run"></i>not run</span>
+      </span>
+      <span class="path" id="count"></span>
+    </div>
+    <div class="scroll"><table class="rep">
+      <thead><tr>
+        <th>PR</th><th>Title</th><th>Author</th><th>Merged</th><th>Tags</th><th id="steps-head">Steps</th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+  </main>
 </div>
-<div class="filters">
-  <select id="f-repo" aria-label="Repository"></select>
-  <select id="f-author" aria-label="Author type"></select>
-  <select id="f-split" aria-label="Split"></select>
-  <select id="f-step" aria-label="Step"></select>
-  <input type="search" id="f-q" placeholder="Search title, number, tag" aria-label="Search">
-  <span class="muted" id="count"></span>
-  <span class="legend">
-    <span><span class="dot done"></span>done</span>
-    <span><span class="dot partial"></span>partial</span>
-    <span><span class="dot skipped"></span>stopped</span>
-    <span><span class="dot not-run"></span>not run</span>
-  </span>
-</div>
-<div class="wrap"><table>
-  <thead><tr>
-    <th>PR</th><th>Title</th><th>Author</th><th>Merged</th><th>Tags</th><th id="steps-head">Steps</th>
-  </tr></thead>
-  <tbody id="rows"></tbody>
-</table></div>
 <script type="application/json" id="data">__DATA__</script>
 <script>
 const DATA = JSON.parse(document.getElementById("data").textContent);
 const rows = DATA.rows;
 const stepNames = rows.length ? rows[0].steps.map(s => s.name) : [];
+const STATUS = {"done": "done", "partial": "partial", "skipped": "stopped", "not-run": "not run"};
 const el = (tag, attrs = {}, ...kids) => {
   const n = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -404,14 +413,14 @@ const el = (tag, attrs = {}, ...kids) => {
   for (const kid of kids) if (kid) n.append(kid);
   return n;
 };
-const chip = (text, cls = "") => el("span", {class: "chip " + cls, text});
-function badges(name) {
+const tag = (text, cls = "") => el("span", {class: "tag " + cls, text});
+function kinds(name) {
   const models = DATA.step_models[name] || [];
   if (!models.length) return null;
-  const box = el("div", {class: "badges"});
+  const box = el("div", {class: "kinds"});
   for (const m of models) {
     const note = m.to_convert ? " (the code still runs it as an Agent)" : "";
-    box.append(el("span", {class: "badge " + m.kind + (m.to_convert ? " to-convert" : ""), text: m.kind,
+    box.append(el("span", {class: "tag " + m.kind + (m.to_convert ? " to-convert" : ""), text: m.kind,
                            title: m.for + note}));
   }
   return box;
@@ -429,13 +438,14 @@ function funnel() {
     const statuses = rows.map(r => r.steps[i].status);
     const passed = statuses.filter(s => s === "done" || s === "partial").length;
     const notRun = statuses.every(s => s === "not-run");
-    const stage = el("div", {class: "stage"},
-      el("span", {class: "muted", text: name}),
-      el("b", {text: notRun ? "–" : String(passed)}),
-      el("span", {class: "muted", text: notRun ? "not run" : `of ${rows.length} PRs`}));
-    const bar = el("div", {class: "bar"}); const fill = el("span");
+    const bar = el("div", {class: "passbar"}); const fill = el("span");
     fill.style.width = notRun ? "0" : (100 * passed / Math.max(rows.length, 1)) + "%";
-    bar.append(fill); stage.append(bar, badges(name) || ""); box.append(stage);
+    bar.append(fill);
+    box.append(el("div", {class: "stat"},
+      el("span", {class: "v" + (notRun ? " none" : ""), text: notRun ? "–" : String(passed)}),
+      el("span", {class: "k", text: name}),
+      el("span", {class: "n", text: notRun ? "not run" : `of ${rows.length} PRs`}),
+      bar, kinds(name)));
   });
 }
 
@@ -471,14 +481,15 @@ function detail(r) {
   const grid = el("div", {class: "stepgrid"});
   for (const s of r.steps) {
     const ul = el("ul"); for (const d of s.details) ul.append(el("li", {text: d}));
-    grid.append(el("div", {class: "stepbox " + s.status}, el("h4", {text: s.name}),
-      el("div", {text: s.summary}), s.details.length ? ul : null, badges(s.name)));
+    grid.append(el("div", {class: "stepbox"}, el("h4", {text: s.name}),
+      el("div", {class: "vb " + s.status}, el("i"), el("span", {text: STATUS[s.status] + " · " + s.summary})),
+      s.details.length ? ul : null, kinds(s.name)));
   }
   td.append(grid);
   const info = [];
   if (r.linked_issues.length) info.push("linked issues " + r.linked_issues.map(n => "#" + n).join(", "));
   if (r.related.length) info.push("related PRs " + r.related.map(n => "#" + n).join(", "));
-  if (info.length) td.append(el("div", {class: "muted", text: info.join(" · ")}));
+  if (info.length) td.append(el("div", {class: "path", text: info.join(" · ")}));
   for (const round of r.rounds) {
     const box = el("div", {class: "round"});
     const head = `Round ${round.index} · head ${round.head}` +
@@ -490,10 +501,9 @@ function detail(r) {
       const labels = [c.kind, c.path ? `${c.path}:${c.line ?? ""}` : null, c.severity, c.criterion,
                       c.defect ? "defect" : null, c.link ? "link: " + c.link : null].filter(Boolean).join(" · ");
       box.append(el("div", {class: "comment"},
-        chip(c.author_type, c.author_type), el("b", {text: c.author + " "}), el("span", {class: "muted", text: labels}),
-        c.dropped
-          ? el("span", {class: "chip tag", text: "dropped: " + c.dropped})
-          : el("span", {class: "chip test", text: c.screened ? "kept" : "eligible"}),
+        el("div", {class: "who"}, tag(c.author_type), el("b", {text: c.author}),
+          el("span", {class: "path", text: labels}),
+          c.dropped ? tag("dropped: " + c.dropped) : tag(c.screened ? "kept" : "eligible", "ok")),
         el("div", {class: "body", text: c.body})));
     }
     td.append(box);
@@ -507,23 +517,28 @@ function render() {
   const shown = rows.filter(matches);
   document.getElementById("count").textContent = `${shown.length} shown`;
   for (const r of shown) {
-    const steps = el("div", {class: "steps"});
-    r.steps.forEach(s => steps.append(el("span", {class: "dot " + s.status, title: `${s.name}: ${s.summary}`})));
-    const tags = el("td");
-    tags.append(chip(r.author_type, r.author_type));
-    if (r.split) tags.append(chip(r.split, r.split === "test" ? "test" : ""));
-    for (const t of r.tags) tags.append(chip(t, "tag"));
-    if (r.related.length) tags.append(chip(`related ×${r.related.length}`));
+    const dots = el("div", {class: "dots"});
+    for (const s of r.steps) {
+      dots.append(el("i", {class: s.status, title: `${s.name}: ${STATUS[s.status]} · ${s.summary}`}));
+    }
+    const tags = el("td", {}, el("div", {class: "chips"}));
+    const chips = tags.firstChild;
+    chips.append(tag(r.author_type));
+    if (r.split) chips.append(tag(r.split, r.split === "test" ? "ok" : ""));
+    for (const t of r.tags) chips.append(tag(t, "warn"));
+    if (r.related.length) chips.append(tag(`related ×${r.related.length}`));
+    const caret = el("span", {class: "caret"});
     const link = r.url.startsWith("https://github.com/")
-      ? el("a", {href: r.url, target: "_blank", rel: "noopener noreferrer", text: "#" + r.number})
+      ? el("a", {class: "pr", href: r.url, target: "_blank", rel: "noopener noreferrer", text: "#" + r.number})
       : el("span", {text: "#" + r.number});
-    const tr = el("tr", {class: "pr"},
-      el("td", {}, link, el("div", {class: "muted", text: r.repo.split("/")[1]})),
-      el("td", {text: r.title}), el("td", {text: r.author}), el("td", {class: "nowrap", text: r.merged_at}),
-      tags, el("td", {}, steps));
+    const tr = el("tr", {class: "case"},
+      el("td", {}, caret, link, el("div", {class: "path", text: r.repo.split("/")[1]})),
+      el("td", {text: r.title}), el("td", {class: "ev", text: r.author}),
+      el("td", {class: "ev mono", style: "white-space:nowrap", text: r.merged_at}), tags, el("td", {}, dots));
     let open = null;
     tr.addEventListener("click", e => {
       if (e.target.tagName === "A") return;
+      caret.classList.toggle("open");
       if (open) { open.remove(); open = null; } else { open = detail(r); tr.after(open); }
     });
     body.append(tr);
