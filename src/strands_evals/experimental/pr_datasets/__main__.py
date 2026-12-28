@@ -5,7 +5,6 @@ import json
 import logging
 import sys
 from collections import Counter
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -41,7 +40,7 @@ from .review_cases import (
     load_crjudgebench,
 )
 from .review_comments import Labelers, ReviewLabels, acted_on_by_severity, label_record
-from .splits import assign_splits
+from .splits import assign_splits, parse_cutoff
 from .statements import generate_statement
 from .store import load_records, save_records
 from .tagger import tag_records
@@ -324,9 +323,7 @@ def _derive(call: StructuredCall, case: ReviewCase, tree: Path) -> list[Issue]:
 
 
 def _split(args: argparse.Namespace) -> int:
-    cutoff = datetime.fromisoformat(args.cutoff)
-    if cutoff.tzinfo is None:
-        cutoff = cutoff.replace(tzinfo=timezone.utc)
+    cutoff = parse_cutoff(args.cutoff)
     decisions = assign_splits(load_records(args.store), cutoff)
     rows = [d.model_dump() for _, d in sorted(decisions.items())]
     args.out.write_text(json.dumps(rows, indent=2))

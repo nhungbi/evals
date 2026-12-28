@@ -16,7 +16,7 @@
 
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from datetime import datetime
+from datetime import datetime, time, timezone
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -39,8 +39,19 @@ class SplitDecision(BaseModel):
     """The PR numbers kept on the same side as this one, itself included."""
 
 
+def parse_cutoff(text: str) -> datetime:
+    """A training cutoff from ISO text. A date alone means the end of that day (UTC), since a cutoff date
+    includes the day itself; a time without a zone is UTC."""
+    cutoff = datetime.fromisoformat(text)
+    if len(text) <= len("YYYY-MM-DD"):
+        cutoff = datetime.combine(cutoff.date(), time.max)
+    return cutoff if cutoff.tzinfo else cutoff.replace(tzinfo=timezone.utc)
+
+
 def assign_splits(records: Iterable[PullRequestRecord], cutoff: datetime) -> dict[tuple[str, int], SplitDecision]:
-    """Split by merge date against the model's training ``cutoff``, keeping related PRs together."""
+    """Split by merge date against the model's training ``cutoff`` (timezone-aware), keeping related PRs together."""
+    if cutoff.tzinfo is None:
+        raise ValueError("cutoff must be timezone-aware; use parse_cutoff for text")
     by_key = {(r.repo, r.number): r for r in records}
     groups = _related_groups(by_key)
     decisions = {}

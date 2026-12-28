@@ -212,3 +212,15 @@ def test_online_report_counts_screened_linked_comments_in_used_rounds():
 
 def test_by_split_groups_items():
     assert reports.by_split([1, 2, 3], lambda n: "test" if n == 2 else "train") == {"test": [2], "train": [1, 3]}
+
+
+def test_a_date_only_cutoff_includes_that_day():
+    cutoff = splits.parse_cutoff("2026-12-10")
+    records = [_pr(1, 10), _pr(2, 11)]
+    records[0].merged_at = datetime(2026, 12, 10, 19, 4, tzinfo=timezone.utc)
+    decisions = splits.assign_splits(records, cutoff)
+    assert decisions[("o/r", 1)].split == "train" and decisions[("o/r", 1)].reason == "merged on or before 2026-12-10"
+    assert decisions[("o/r", 2)].split == "test"
+    assert splits.parse_cutoff("2026-12-10T12:00").tzinfo == timezone.utc
+    with pytest.raises(ValueError, match="timezone-aware"):
+        splits.assign_splits(records, datetime(2026, 12, 10))
