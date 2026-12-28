@@ -255,8 +255,9 @@ def run_tests(
     timeout: float = 3600,
 ) -> dict[str, str] | None:
     """Outcomes per test in a fresh grading container, or None if a patch didn't apply or no report came back."""
+    # A frozen image is run by its ID, so a later rebuild of the same tag can't change what a saved case grades on.
     result = runtime.run(
-        spec.base_tag,
+        spec.image_ids.get(spec.base_tag, spec.base_tag),
         test_command(spec, test_files, patches),
         mounts={task_dir: "/task"},
         timeout=timeout,

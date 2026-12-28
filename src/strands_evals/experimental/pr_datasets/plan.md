@@ -238,7 +238,13 @@ Change2Task's code is out: `microsoft/RepoLaunch`, branch `change2task` (v0.3.0,
 - **Leftover hints (Kiro's addition):** lines anywhere in the task state that name a function or class the restoration adds (4+ characters, not dunder, and not already found anywhere in the repo at the pre-merge commit, since names like `close` match everywhere) or reference the PR (`#N`, `/pull/N`). A hit tags the case `leftover-hint`, which keeps it out of the test set.
 - **Tags and interface hints:** B2/B3 tags read the PR's own test change, not the whole modern test modules the test patch re-adds. Interfaces are compared between the task state and the modern base, so a hint shows today's name, path and signature (for example `Greeter.greet` after a function moved into a class).
 - **Package moves:** the PR's diff is split with the package directory at its pre-merge commit. When that was the root and the modern base has the package under a directory (harness-sdk moved into `strands-py/` at `babc25c4`), the PR's paths are mapped under it. Other moves are skipped with a reason.
-- **Frozen images:** both image IDs and `uv pip freeze` of the test environment are kept on the case's `EnvironmentSpec`.
+- **Frozen images:** both image IDs and `uv pip freeze` of the test environment are kept on the case's `EnvironmentSpec`. Grading runs the image by its recorded ID, so a later rebuild of the same tag can't change what a saved case grades on; each L3 attempt's image tag carries a hash of its task patch.
+- **Hidden test files:** the PR's test modules and its other changed test files (conftest, fixtures, helpers) that exist on the modern base are removed from the task state and re-added by the test patch.
+- **Deviations from the released code, besides those above:**
+  - Targets aren't limited to the tests the PR touched. The released `launch --pr` path makes the PR's new or changed tests the targets and its untouched tests controls, and rejects a candidate when a control fails on the task state. Here any test in the PR's test modules that fails on the task state is a target, so an over-broad task patch can be accepted with extra fail-to-pass tests. Mapping the PR's test names onto JUnit IDs would close this.
+  - The allowed paths are the whole package, not the PR's source files. This doesn't matter for L1 and L2; an L3 agent may edit any source file.
+  - L2's patch is not validated again when it equals L1's (the same patch gets the same verdict), and full fidelity is checked after the lifecycle rather than before, since the check counts come from the runs; the size gates run before.
+  - The L3 hook returns why an attempt failed, if it did, and that becomes the next attempt's feedback.
 
 Checked:
 - Ported 7 of the released tests (fidelity weights, directional gates, scope rules, moved-file lookup, a target that still passes, untracked files in the diff).

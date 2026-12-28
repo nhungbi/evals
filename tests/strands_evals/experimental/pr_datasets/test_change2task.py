@@ -441,3 +441,70 @@ def test_build_fix_case_uses_the_fallback_when_no_test_passes_with_the_fix(moved
     fc.build_fix_case(_record(merge), tmp_path / "c", tmp_path / "w", runtime, fallback=lambda *a: calls.append(a))
 
     assert len(calls) == 1
+
+
+def test_the_prs_other_test_files_are_hidden_and_restored(tmp_path, monkeypatch):
+    repo = tmp_path / "clone"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / "pyproject.toml").write_text("[project]\nname='x'\n")
+    (repo / "src" / "a.py").write_text(START)
+    (repo / "tests" / "conftest.py").write_text("LOUD = False\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "start")
+    _git(repo, "checkout", "-q", "-b", "pr")
+    (repo / "src" / "a.py").write_text(MERGED)
+    (repo / "tests" / "test_a.py").write_text(TESTS)
+    (repo / "tests" / "conftest.py").write_text("LOUD = True\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "feat")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+    merge = _git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(c2t, "ensure_clone", lambda name, clones: repo)
+    task, healthy = _junit(test_loud="failed", test_plain="passed"), _junit(test_loud="passed", test_plain="passed")
+    runtime = FakeRuntime([task, task, healthy, healthy, healthy, healthy])
+
+    case = c2t.build_change2task_case(
+        _record(merge), "Loud", "issue", tmp_path / "c", tmp_path / "w", runtime, modern_sha=merge
+    )
+
+    assert case is not None
+    tree = tmp_path / "w" / "strands-agents__evals" / "pr-5-c2t" / case.construction / "base" / "repo"
+    assert not (tree / "tests" / "conftest.py").exists() and "+LOUD = True" in case.test_patch
+
+
+def test_an_l3_failure_reason_becomes_the_next_attempts_feedback(moved_clone, tmp_path, monkeypatch):
+    clone, merge = moved_clone
+    monkeypatch.setattr(c2t, "ensure_clone", lambda repo, clones: clone)
+    monkeypatch.setattr(c2t, "code_mapping", lambda repo, patch: "no unique match")
+    requests = []
+
+    def reconstruct(request):
+        requests.append(request)
+        return "agent timed out"
+
+    c2t.build_change2task_case(
+        _record(merge),
+        "s",
+        "issue",
+        tmp_path / "c",
+        tmp_path / "w",
+        FakeRuntime([]),
+        modern_sha=_git(clone, "rev-parse", "HEAD"),
+        reconstruct=reconstruct,
+        max_l3_attempts=2,
+    )
+
+    assert requests[1].feedback[-1] == "L3 attempt 1: agent timed out"
+
+
+def test_grading_runs_a_frozen_image_by_its_id():
+    spec = fc.EnvironmentSpec(repo="o/r", start_sha="abc", start_date=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    spec.image_ids = {spec.base_tag: "sha256:frozen"}
+    runtime = FakeRuntime([_junit(t="passed")])
+    tags = []
+    runtime.run = lambda tag, command, **kw: (tags.append(tag), subprocess.CompletedProcess([], 0, "", ""))[1]
+    fc.run_tests(runtime, spec, Path("/tmp"), ["tests/test_a.py"], [])
+    assert tags == ["sha256:frozen"]

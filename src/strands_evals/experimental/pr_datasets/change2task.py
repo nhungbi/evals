@@ -15,23 +15,12 @@ state ``C``. The restoration patch ``G`` is the inverse of ``D`` and is the case
 - **L3, agent reconstruction:** a pluggable ``Reconstructor`` edits a copy of ``H``, given all
   earlier feedback (up to four attempts).
 
-Every candidate must pass, in order: qualification (non-empty, ``git diff --check``, changed
-``.py``/``.json``/``.toml`` files reparse), scope (no tests, lock files, dependency manifests or
-repo metadata), the size gates (at least half the PR's files, hunks and lines, at most 2.5 times
-its lines), the lifecycle check, and profile fidelity of at least 0.65. The lifecycle check runs
-the PR's test modules, as they are on ``H``, twice each on ``H``, ``C`` and the restored state:
-target checks pass on ``H`` and the restored state and fail by assertion (not by an error or
-import failure) on ``C``; regression checks pass in all three. Where the released code takes
-check lists from a benchmark, this module finds them in the test modules, so flaky tests drop
-out instead of rejecting the candidate. Then the leftover-hint check (not part of Change2Task)
-looks for what was undone in the rest of the task state.
-
-The agent's tree is ``C`` with the PR's test modules removed; the test patch adds them back for
-grading, so ``fix_cases.grade_fix`` and ``check_case`` work unchanged. The images are frozen: their
-IDs and installed package versions are kept on the case's ``EnvironmentSpec``.
+The checks each candidate must pass, and where this port differs from the released code, are in
+plan.md Phase 5.
 """
 
 import ast
+import hashlib
 import json
 import logging
 import re
@@ -547,8 +536,10 @@ class ReconstructionRequest(BaseModel):
     feedback: list[str] = Field(default_factory=list)
 
 
-Reconstructor = Callable[[ReconstructionRequest], None]
-"""L3 hook: edits ``request.worktree`` so the PR's behavior is gone and the rest still works."""
+Reconstructor = Callable[[ReconstructionRequest], str | None]
+"""L3 hook: edits ``request.worktree`` so the PR's behavior is gone and the rest still works.
+
+Returns why the attempt failed (an agent timeout or error), or None; the reason becomes the attempt's feedback."""
 
 
 # --- Building a case --------------------------------------------------------------------------
@@ -577,6 +568,7 @@ class _Inputs:
     modern_tree: Path
     out: Path
     test_files: list[str]
+    test_support: list[str]
     source_profile: ChangeProfile
     source_targets: int | None
     allowed: list[str]
@@ -631,6 +623,8 @@ def build_change2task_case(
     test_files = [p for p in changed_tests if is_test_module(p) and (modern_tree / p).is_file()]
     if not test_files:
         return _skip(record, "the PR's test modules are not on the modern base")
+    # The PR's other test files (conftest, fixtures, helpers) are hidden too, as fix cases hide every changed test path.
+    test_support = [p for p in changed_tests if not is_test_module(p) and (modern_tree / p).is_file()]
     inputs = _Inputs(
         runtime=runtime,
         record=record,
@@ -639,6 +633,7 @@ def build_change2task_case(
         modern_tree=modern_tree,
         out=out,
         test_files=test_files,
+        test_support=test_support,
         source_profile=patch_profile(source_patch),
         source_targets=_tests_touched(history_tests) or None,
         allowed=["**"] if package_dir == "." else [f"{package_dir}/*"],
@@ -658,8 +653,7 @@ def build_change2task_case(
                 max_attempts=max_l3_attempts,
                 feedback=list(feedback),
             )
-            reconstruct(request)
-            return None
+            return reconstruct(request)
 
         return run
 
@@ -696,7 +690,7 @@ def build_change2task_case(
 
 def _make_candidate(modern_tree: Path, level: Construction, make: Callable[[Path], str | None]) -> _Candidate | str:
     """Run one level on a scratch git repo of the modern base, then the qualification gate."""
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         repo = Path(tmp) / "repo"
         _scratch_repo(modern_tree, repo)
         if error := make(repo):
@@ -750,21 +744,25 @@ def _check(inputs: _Inputs, candidate: _Candidate, repeats: int) -> FixCase | st
     tree = level_out / "base" / "repo"
     if tree.exists():
         shutil.rmtree(tree)
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         repo = Path(tmp) / "repo"
         _scratch_repo(inputs.modern_tree, repo)
         subprocess.run(
             ["git", "-C", str(repo), "apply", "--binary", "-"], input=candidate.task_patch, text=True, check=True
         )
-        for path in test_files:
+        hidden = [*test_files, *inputs.test_support]
+        for path in hidden:
             (repo / path).unlink()
         _git(repo, "add", "-A", "--force")
-        # The test patch adds the PR's test modules back, at their modern-base version.
-        test_patch = _git(repo, "diff", "--cached", "--binary", "-R", "--", *test_files)
+        # The test patch adds the PR's test files back, at their modern-base version.
+        test_patch = _git(repo, "diff", "--cached", "--binary", "-R", "--", *hidden)
         shutil.rmtree(repo / ".git")
         shutil.copytree(repo, tree, symlinks=True)
 
-    spec = spec_for(inputs.clone, record.repo, inputs.modern, tree, variant=f"pr{record.number}-{candidate.level}")
+    variant = f"pr{record.number}-{candidate.level}"
+    if candidate.level == "agent-reconstruction":  # several L3 attempts, so tag each by its patch
+        variant += "-" + hashlib.sha256(candidate.task_patch.encode()).hexdigest()[:8]
+    spec = spec_for(inputs.clone, record.repo, inputs.modern, tree, variant=variant)
     # Healthy and restored are the same tree here (G is the inverse of D), so both run as "after".
     runs = run_states(
         runtime=inputs.runtime,
