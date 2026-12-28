@@ -255,6 +255,34 @@ Not done yet:
 3. Compliance check for Strandly comments.
 4. Done when: the comments kept for 20 PRs look right on a manual skim.
 
+Status: code done; rounds and eligibility run on real data; the LLM steps are tested with fakes only, so the manual skim is still to do. Run it with `review-labels --store DIR --repo REPO --work WORK --out DIR [--model MODEL_ID]`. Without `--model` it stops after rounds and eligibility.
+
+FineCR publishes its method and criteria (Table 2) but no code or prompts, so `review_comments.py` follows the paper's text. The screener question also carries Martian's skip list, worded from its released `prompts.py` (MIT).
+- **Rounds:** each feedback item (review body, inline comment, discussion comment) goes on the commit its author saw: GitHub's reviewed commit for a review and the original commit for an inline comment, even when that commit was later force-pushed out of the PR. A discussion comment goes on the newest head seen before it. One round per such commit, ordered by its first feedback. The round's candidates for resolving its comments are the later commits, or for a force-pushed head the heads reviewed after it plus the final head. Each candidate's change is its diff from the state before it, limited to the PR's files, so a rebase doesn't bring in main's changes. Rounds whose diff from the fork point is over 1,000 lines are skipped (FineCR).
+- **Eligible:** FineCR drops the PR author's comments and every bot. Here the PR author's comments and bots other than Strandly are dropped. Strandly is kept and tagged, per the bot-comments decision.
+- **Screener:** one yes/no `strands.decisions` question with FineCR's EC1 definition (requests, questions pointing to an issue, nits and suggestion blocks count; read the whole comment) and Martian's skip list. An `Uncertain` answer counts as not actionable, as FineCR does with failed calls.
+- **Labeler:** one of the 14 criteria, with each criterion's definition and reviewer question from Table 2, or "none of these", which drops the comment (FineCR). A second question sets the defect flag for the defects-only score.
+- **Linker:** candidates as above; for an inline comment, only candidates that change its file, with only that file's diff; for a general comment, each file's diff cut to 150 lines (FineCR). It asks resolved, partially resolved or not resolved, plus one yes/no per candidate. Answers can only name candidates, so the linker can't invent links (FineCR's second safeguard). Capped at 7 candidates, so the questions fit the Decisions API's 8; `Link.candidates_cut` marks a cut.
+- **Compliance check (Kiro's measures for Martian's planned checks):** for each acted-on Strandly comment, the lines the linked commits changed (fix effort), and the share of their added lines of 8+ characters still present at the merge commit and on today's main (a low share hints at a revert). `acted_on_by_severity` gives acted-on counts by Strandly's own label (`important`, `suggestion` and so on); a flat rate across labels hints at blind compliance.
+- **Not built from FineCR:** the screener's and linker's one-sentence reasons (`DecisionResult` has no free text), the labeler's confidence level, and its comparison of 2 or 3 candidate criteria as a separate step. That comparison is asked for in the question text instead.
+
+Run on the 100 mined PRs (2026-12-28, rounds and eligibility only):
+
+| | evals | harness-sdk |
+| --- | --- | --- |
+| PRs with a review round | 34 of 50 | 50 of 50 |
+| Rounds | 69 | 202 |
+| Rounds on a head later force-pushed away | 14 | 11 |
+| Rounds skipped (diff over 1,000 lines) | 4 | 23 |
+| Eligible comments in used rounds (Strandly, human) | 176 (113, 63) | 463 (350, 113) |
+| Eligible comments in a round with no later commit | 42 | 66 |
+
+Comments in a round with no later commit can't be linked, so they will all be dropped as not acted on.
+
+Not done yet:
+- **The LLM run and the manual skim of 20 PRs:** they need Bedrock credentials and a model choice (open question 3).
+- **Linker accuracy against labels:** FineCR measured its linker against 500 human-checked links (90.4% right). There are no such labels here yet; the manual skim is the first check.
+
 **Phase 7: Review cases (type 2)**
 1. Review-case builder.
 2. Issue-matching judge.

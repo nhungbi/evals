@@ -22,6 +22,7 @@ from .github import GitHubClient
 from .judges import llm_judge
 from .miner import mine_merged_prs
 from .records import AuthorType, PullRequestRecord
+from .review_comments import Labelers, ReviewLabels, acted_on_by_severity, label_record
 from .statements import generate_statement
 from .store import load_records, save_records
 from .tagger import tag_records
@@ -75,6 +76,20 @@ def main(argv: list[str] | None = None) -> int:
         default="origin/HEAD",
         help="git ref to freeze as the Change2Task modern base, resolved once per run (default: the default branch)",
     )
+    review = commands.add_parser(
+        "review-labels",
+        help="split PRs into review rounds, then screen, label and link each reviewer comment (FineCR)",
+    )
+    review.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
+    review.add_argument("--repo", required=True)
+    review.add_argument("--limit", type=int, default=20, help="newest N PRs by merge date")
+    review.add_argument("--work", type=Path, required=True, help="directory for clones")
+    review.add_argument("--out", type=Path, required=True, help="directory to save one JSON file per PR in")
+    review.add_argument(
+        "--model",
+        help="Bedrock model ID for the screener, labeler and linker, run as an LLMDecisionModel. Without it, "
+        "only rounds and the eligibility rule are computed. For System One backends, call label_record from Python.",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -82,6 +97,8 @@ def main(argv: list[str] | None = None) -> int:
         return _env_check(args)
     if args.command == "fix-cases":
         return _fix_cases(args)
+    if args.command == "review-labels":
+        return _review_labels(args)
     new = mine_merged_prs(GitHubClient(), args.repo, args.limit, path_prefix=args.path_prefix)
 
     # Retag the whole store so related PRs are linked across runs.
@@ -159,6 +176,45 @@ def _fix_cases(args: argparse.Namespace) -> int:
         f"{'' if args.judge_model else ' (none without --judge-model)'}\n"
     )
     return 0
+
+
+def _review_labels(args: argparse.Namespace) -> int:
+    records = _newest(args.store, args.repo, args.limit)
+    if not records:
+        sys.stderr.write(f"no records for {args.repo} in {args.store}; run `mine` first\n")
+        return 1
+    labelers = None
+    if args.model:
+        model = llm_judge(args.model)
+        labelers = Labelers(screener=model, classifier=model, linker=model)
+    args.out.mkdir(parents=True, exist_ok=True)
+    results: list[ReviewLabels] = []
+    for record in records:
+        labels = label_record(record, args.work / "clones", labelers)
+        results.append(labels)
+        (args.out / f"pr-{record.number}.json").write_text(labels.model_dump_json(indent=2))
+    sys.stdout.write(_review_summary(results, args.out, labeled=labelers is not None))
+    return 0
+
+
+def _review_summary(results: list[ReviewLabels], out: Path, labeled: bool) -> str:
+    rounds = [r for labels in results for r in labels.rounds]
+    skipped = Counter(r.skipped for r in rounds if r.skipped)
+    comments = [c for r in rounds if not r.skipped for c in r.comments]
+    by_type: Counter[str] = Counter(_type(c.feedback.author.type) for c in comments)
+    kept: Counter[str] = Counter(_type(c.feedback.author.type) for c in comments if c.kept)
+    drops: Counter[str] = Counter(c.dropped for c in comments if c.dropped)
+    lines = [
+        f"saved {len(results)} PRs in {out}: {len(rounds)} review rounds, {len(rounds) - sum(skipped.values())} used",
+        f"rounds skipped: {dict(skipped)}",
+        f"comments in used rounds by author: {dict(by_type)}",
+        f"{'kept' if labeled else 'eligible'} by author: {dict(kept)}",
+        f"dropped: {dict(drops)}",
+    ]
+    if labeled:
+        severity = acted_on_by_severity(results)
+        lines.append(f"Strandly acted on / actionable by severity: {severity}")
+    return "\n".join(lines) + "\n"
 
 
 def _newest(store: Path, repo: str, limit: int | None) -> list[PullRequestRecord]:

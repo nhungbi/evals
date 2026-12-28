@@ -1,0 +1,754 @@
+"""Review comments for task types 2 and 3: split PRs into review rounds, then screen, label and link comments.
+
+Follows FineCR (arXiv 2612.01019), which publishes its method and criteria but no code:
+
+- **Rounds (FineCR 3.2):** a round is one or more consecutive commits plus the feedback on them,
+  and ends when the author pushes again. Feedback is a review body, an inline comment or a
+  discussion comment. Each is placed on the commit it was made on (GitHub's commit for reviews,
+  the original commit for inline comments), even if it was later force-pushed out of the PR. A
+  discussion comment goes on the newest head seen before it. Commit times stand in for push
+  times. Rounds whose diff is over 1,000 lines are skipped.
+- **Eligible (FineCR EC2):** the PR author's own comments are replies, not review, and are
+  dropped. Other bots are dropped. Strandly's comments are kept and tagged, per the plan.
+- **Screener (FineCR EC1, Martian's skip list):** an LLM decides whether the comment asks for or
+  implies a change. An ``Uncertain`` answer counts as not actionable, as in FineCR.
+- **Criterion labeler (FineCR 3.4, Table 2):** one of the 14 criteria, or none (dropped), plus a
+  defect flag for the defects-only score (LangChain's subset, plan row 13).
+- **Linker (FineCR 3.5):** candidates are the PR's later commits; for an inline comment only
+  those touching its file, with only that file's diff; for a general comment each file's diff is
+  cut to 150 lines. The LLM answers resolved, partially resolved or not resolved, and which
+  candidates did it, from evidence in the diff rather than topic overlap.
+- **Compliance check (plan, Martian's planned checks; Kiro's measures):** for acted-on Strandly
+  comments, the lines the fix changed, the share of the fix's added lines still there at the
+  merge and on today's main (a low share hints at a revert), and acted-on rates by Strandly's
+  severity label.
+
+Each LLM step is a ``strands.decisions`` ``DecisionModel``, like the fix-case judges.
+"""
+
+import asyncio
+import logging
+import re
+import subprocess
+from collections import Counter, defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+from strands.decisions import DecisionModel, Question, Uncertain
+
+from ..._async import run_async
+from .environment import ensure_clone, ensure_commit, pre_merge_sha
+from .records import Author, AuthorType, PullRequestRecord
+
+logger = logging.getLogger(__name__)
+
+MAX_ROUND_DIFF_LINES = 1000
+MAX_GENERAL_FILE_DIFF_LINES = 150
+MAX_CANDIDATES = 7
+"""Linker candidates per comment: with the status question, 8 questions, the Decisions API's cap."""
+MAX_STATE_CHARS = 60_000
+MAX_CONCURRENT_CALLS = 8
+KEPT_LINE_MIN_CHARS = 8
+
+CommentKind = Literal["inline", "review", "discussion"]
+LinkStatus = Literal["resolved", "partially resolved", "not resolved"]
+
+CRITERIA: dict[str, tuple[str, str, str]] = {
+    "Design focus": (
+        "Design & Architecture",
+        "The comment concerns the overall design of the change and how it fits into the system, "
+        "not only line-level details.",
+        "Does the comment raise/evaluate the overall design or system fit (not only line-level mechanics)?",
+    ),
+    "Functionality & requirements": (
+        "Correctness & Behavior",
+        "The comment checks that the change does what the developer intends and meets its requirements.",
+        "Does the comment verify that the change implements the intended behavior/requirements?",
+    ),
+    "Edge cases & failure scenarios": (
+        "Correctness & Behavior",
+        "The comment points to edge cases such as unusual inputs, error scenarios or concurrency "
+        "problems that the change must handle.",
+        "If the comment is about behavior/correctness, does it mention edge cases, error scenarios, "
+        "or concurrency hazards?",
+    ),
+    "Complexity as understandability risk": (
+        "Readability, Maintainability & Standards",
+        "The comment says that the code is too complex to be understood quickly by readers, which "
+        "makes bugs more likely.",
+        "If the comment critiques complexity, does it frame complexity in terms of understandability and bug risk?",
+    ),
+    "Avoid over-engineering": (
+        "Readability, Maintainability & Standards",
+        "The comment asks the developer to solve the current problem instead of adding speculative "
+        "generality for the future.",
+        "Does the comment push back on speculative future-proofing in favor of solving current requirements?",
+    ),
+    "Naming clarity": (
+        "Readability, Maintainability & Standards",
+        "The comment asks for names that communicate the purpose of an item while staying easy to read.",
+        "If the comment is about naming, does it push toward names that communicate purpose without "
+        "harming readability?",
+    ),
+    'Comments explain "why"': (
+        "Readability, Maintainability & Standards",
+        "The comment asks for code comments that explain the intent or reasoning behind the code, "
+        "not what the code does.",
+        "If the comment is about code comments, does it encourage comments that explain "
+        "intent/reasoning rather than restating code?",
+    ),
+    "Coding standards / style guide grounded": (
+        "Readability, Maintainability & Standards",
+        "The comment asks the code to follow an agreed style guide or coding standard rather than personal taste.",
+        "If the comment is about style/standards, is it grounded in an agreed standard (style "
+        "guide/coding standard) rather than taste?",
+    ),
+    "Documentation requested/updated when needed": (
+        "Readability, Maintainability & Standards",
+        "The comment asks for documentation to be added or updated when the change affects how the "
+        "code is used, built, tested or released.",
+        "If the change affects usage/build/test/release, does the comment ensure documentation is "
+        "updated (or request it)?",
+    ),
+    "Ask for appropriate tests": (
+        "Testing & Verification",
+        "The comment asks for unit, integration or end-to-end tests that suit the change.",
+        "Does the comment request unit/integration/e2e tests when appropriate?",
+    ),
+    "Test validity (not just presence)": (
+        "Testing & Verification",
+        "The comment checks that the tests are meaningful and really verify the behavior, not only that tests exist.",
+        "If the comment discusses tests, does it check that tests are meaningful/valid (not superficial)?",
+    ),
+    "Performance & efficiency awareness": (
+        "Risk & Non-Functional",
+        "The comment points to performance bottlenecks or inefficiencies and asks for an improvement "
+        "or a justification.",
+        "If the comment concerns performance, does it surface bottlenecks/inefficiencies and ask for "
+        "appropriate improvements/justification?",
+    ),
+    "Error handling & logging": (
+        "Risk & Non-Functional",
+        "The comment asks for proper error handling or logging so that problems can be debugged.",
+        "If the comment concerns reliability, does it address error handling/logging for debuggability?",
+    ),
+    "Dependencies & reuse": (
+        "Risk & Non-Functional",
+        "The comment concerns the reuse of existing libraries or components and the management of dependencies.",
+        "If the comment concerns dependencies, does it address reuse and dependency management "
+        "quality (up-to-date, secure, maintained)?",
+    ),
+}
+"""FineCR's Table 2: criterion -> (category, definition, reviewer question)."""
+
+NO_CRITERION = "none of these"
+
+_SEVERITY = re.compile(
+    r"^\s*\*\*\s*(Issue \(Important\)|Important|Critical|Issue|Suggestion|Nit|Question)\s*\**", re.IGNORECASE
+)
+_DIFF_FILE = re.compile(r"^diff --git a/(\S+) b/(\S+)$", re.MULTILINE)
+
+
+class Feedback(BaseModel):
+    """One review body, inline comment or discussion comment, placed on the commit the reviewer saw.
+
+    Attributes:
+        anchor_sha: The commit the comment is placed on (see the module docstring).
+        thread: Earlier comments in the same inline thread, oldest first, as ``login: body``.
+        severity: Strandly's own label (``important``, ``suggestion`` and so on), if it gave one.
+    """
+
+    id: str
+    kind: CommentKind
+    author: Author
+    body: str
+    created_at: datetime
+    anchor_sha: str
+    path: str | None = None
+    line: int | None = None
+    diff_hunk: str | None = None
+    thread_id: str | None = None
+    reply_to_id: str | None = None
+    thread: list[str] = Field(default_factory=list)
+    thread_resolved: bool | None = None
+    thread_outdated: bool | None = None
+    severity: str | None = None
+
+
+class Link(BaseModel):
+    status: LinkStatus
+    commits: list[str] = Field(default_factory=list)
+    candidates: list[str] = Field(default_factory=list)
+    candidates_cut: bool = False
+    """True when more than ``MAX_CANDIDATES`` commits qualified and the newest were left out."""
+
+    @property
+    def acted_on(self) -> bool:
+        return self.status != "not resolved" and bool(self.commits)
+
+
+class Compliance(BaseModel):
+    """Kiro's measures for the plan's compliance check on one acted-on Strandly comment."""
+
+    fix_lines: int
+    kept_at_merge: float | None = None
+    """Share of the fix's added lines (8+ characters) still in the file at the merge commit."""
+    kept_on_main: float | None = None
+    """The same share on the default branch head when labeled."""
+
+
+class LabeledComment(BaseModel):
+    feedback: Feedback
+    actionable: bool | None = None
+    criterion: str | None = None
+    category: str | None = None
+    defect: bool | None = None
+    link: Link | None = None
+    compliance: Compliance | None = None
+    dropped: str | None = None
+    """Why the comment is not kept, or None if it is."""
+
+    @property
+    def kept(self) -> bool:
+        return self.dropped is None
+
+
+class ReviewRound(BaseModel):
+    """Attributes:
+    head_sha: The newest commit of the round: the code its reviewers saw.
+    head_in_pr: False when the head was force-pushed out of the PR's final commits.
+    commits: The round's commits, oldest first.
+    later_commits: States after the round, oldest first: candidates for resolving its comments.
+        Each candidate's change is its diff from the state before it (``step_base``).
+    diff_lines: Changed lines from the PR's fork point to ``head_sha``, binary files left out.
+    """
+
+    index: int
+    head_sha: str
+    head_in_pr: bool = True
+    commits: list[str]
+    later_commits: list[str]
+    pr_files: list[str] = Field(default_factory=list)
+    """Files the merged PR changes; step diffs are limited to them, since a rebase brings in main's changes."""
+    comments: list[LabeledComment] = Field(default_factory=list)
+    diff_lines: int | None = None
+    skipped: str | None = None
+
+    def step_base(self, sha: str) -> str:
+        """The state just before candidate ``sha``: the head, or the previous candidate."""
+        states = [self.head_sha, *self.later_commits]
+        return states[states.index(sha) - 1]
+
+
+class ReviewLabels(BaseModel):
+    repo: str
+    pr: int
+    title: str
+    author: Author
+    merged_at: datetime
+    rounds: list[ReviewRound]
+    modern_sha: str | None = None
+
+    def kept(self) -> list[LabeledComment]:
+        return [c for r in self.rounds if r.skipped is None for c in r.comments if c.kept]
+
+
+# --- Rounds -----------------------------------------------------------------------------------
+
+
+def strandly_severity(body: str) -> str | None:
+    match = _SEVERITY.match(body)
+    return match.group(1).lower() if match else None
+
+
+def feedback_items(record: PullRequestRecord) -> list[Feedback]:
+    """Every non-empty review body, inline comment and discussion comment, placed on the commit its author saw.
+
+    A review is placed on its reviewed commit and an inline comment on its original commit, even
+    when that commit was later force-pushed out of the PR. A discussion comment has no commit, so it
+    goes on the newest head seen before it: a reviewed commit, by the time of its first review, or a
+    PR commit, by its commit time.
+    """
+    by_id = {c.id: c for c in record.review_comments}
+    items: list[Feedback] = []
+    for review in record.reviews:
+        if review.body.strip() and review.submitted_at is not None and review.commit_sha:
+            items.append(
+                Feedback(
+                    id=review.id,
+                    kind="review",
+                    author=review.author,
+                    body=review.body,
+                    created_at=review.submitted_at,
+                    anchor_sha=review.commit_sha,
+                    severity=_severity(review.author, review.body),
+                )
+            )
+    for comment in record.review_comments:
+        anchor = comment.original_commit_sha or comment.commit_sha
+        if not comment.body.strip() or anchor is None:
+            continue
+        thread: list[str] = []
+        parent = by_id.get(comment.reply_to_id or "")
+        while parent is not None:
+            thread.insert(0, f"{parent.author.login}: {parent.body}")
+            parent = by_id.get(parent.reply_to_id or "")
+        items.append(
+            Feedback(
+                id=comment.id,
+                kind="inline",
+                author=comment.author,
+                body=comment.body,
+                created_at=comment.created_at,
+                anchor_sha=anchor,
+                path=comment.path,
+                line=comment.line or comment.original_line,
+                diff_hunk=comment.diff_hunk,
+                thread_id=comment.thread_id,
+                reply_to_id=comment.reply_to_id,
+                thread=thread,
+                thread_resolved=comment.thread_resolved,
+                thread_outdated=comment.thread_outdated,
+                severity=_severity(comment.author, comment.body),
+            )
+        )
+    seen: dict[str, datetime] = {c.sha: c.committed_at for c in record.commits}
+    for item in items:
+        seen[item.anchor_sha] = min(item.created_at, seen.get(item.anchor_sha, item.created_at))
+    heads = sorted(seen.items(), key=lambda kv: kv[1])
+    for discussion in record.issue_comments:
+        before = [sha for sha, when in heads if when <= discussion.created_at]
+        if discussion.body.strip() and before:
+            items.append(
+                Feedback(
+                    id=discussion.id,
+                    kind="discussion",
+                    author=discussion.author,
+                    body=discussion.body,
+                    created_at=discussion.created_at,
+                    anchor_sha=before[-1],
+                    severity=_severity(discussion.author, discussion.body),
+                )
+            )
+    return sorted(items, key=lambda f: f.created_at)
+
+
+def extract_rounds(record: PullRequestRecord) -> list[ReviewRound]:
+    """Review rounds, one per commit that got feedback, in order of their first feedback; nothing is screened yet.
+
+    For a head still in the PR, the round's commits run from the previous such head, and the later
+    commits are the PR's commits after it. A head that was force-pushed away holds only itself, and
+    its later commits are the heads reviewed after it plus the PR's final head: commit times can't
+    order rebased commits, but the reviewed heads are ordered by their reviews.
+    """
+    position = {c.sha: i for i, c in enumerate(record.commits)}
+    grouped: dict[str, list[Feedback]] = defaultdict(list)
+    for item in feedback_items(record):
+        grouped[item.anchor_sha].append(item)
+    ordered = sorted(grouped.items(), key=lambda kv: kv[1][0].created_at)
+    final = record.commits[-1].sha if record.commits else record.head_sha
+    rounds: list[ReviewRound] = []
+    previous = -1
+    for number, (head, items) in enumerate(ordered):
+        if head in position:
+            commits = [c.sha for c in record.commits[previous + 1 : position[head] + 1]] or [head]
+            later = [c.sha for c in record.commits[position[head] + 1 :]]
+            previous = max(previous, position[head])
+        else:
+            commits = [head]
+            later = list(dict.fromkeys(h for h, _ in ordered[number + 1 :] if h != head))
+            if final not in later and final != head:
+                later.append(final)
+        rounds.append(
+            ReviewRound(
+                index=number,
+                head_sha=head,
+                head_in_pr=head in position,
+                commits=commits,
+                later_commits=later,
+                pr_files=record.files,
+                comments=[LabeledComment(feedback=f, dropped=_ineligible(f, record)) for f in items],
+            )
+        )
+    return rounds
+
+
+def measure_rounds(rounds: list[ReviewRound], clone: Path, pre_merge: str) -> None:
+    """Set each round's diff size and skip it when over ``MAX_ROUND_DIFF_LINES`` or its head can't be fetched.
+
+    Later states that can't be fetched are dropped from the round's candidates.
+    """
+    for round_ in rounds:
+        round_.later_commits = [sha for sha in round_.later_commits if _fetchable(clone, sha)]
+        try:
+            ensure_commit(clone, round_.head_sha)
+            base = _git(clone, "merge-base", pre_merge, round_.head_sha).strip()
+            numstat = _git(clone, "diff", "--numstat", base, round_.head_sha)
+        except subprocess.CalledProcessError:
+            round_.skipped = "head commit can't be fetched"
+            continue
+        round_.diff_lines = sum(
+            int(added) + int(removed)
+            for added, removed, _ in (line.split("\t", 2) for line in numstat.splitlines())
+            if added != "-"
+        )
+        if round_.diff_lines > MAX_ROUND_DIFF_LINES:
+            round_.skipped = f"diff over {MAX_ROUND_DIFF_LINES} lines"
+
+
+def _ineligible(item: Feedback, record: PullRequestRecord) -> str | None:
+    """FineCR EC2, except that Strandly is kept (and tagged by its author type)."""
+    if item.author.login is not None and item.author.login == record.author.login:
+        return "written by the PR author"
+    if item.author.type == AuthorType.OTHER_BOT:
+        return "written by a bot other than Strandly"
+    return None
+
+
+def _severity(author: Author, body: str) -> str | None:
+    return strandly_severity(body) if author.type == AuthorType.STRANDLY else None
+
+
+# --- LLM steps --------------------------------------------------------------------------------
+
+SCREEN_QUESTION: Question = {
+    "question": (
+        "Does this review comment ask for, or clearly imply, a change to the code, tests, documentation "
+        "or design? Explicit requests, questions that point to a possible issue, optional or nit "
+        "suggestions and GitHub suggestion blocks count. Read the whole comment: if any part of it "
+        "requests a change, answer true, even if it starts with approval. Answer false if it only "
+        "approves the change, thanks the developer, reports a status, progress, quota or limit, is a "
+        'summary with no concrete finding, says "looks good" or "no issues found", or discusses a '
+        "topic without implying any change. Also answer false for a follow-up that only confirms a "
+        "fix, acknowledges a clarification, or says a parent comment was wrong, too broad, "
+        "pre-existing, already addressed or out of scope, unless it raises a new distinct issue."
+    ),
+    "choices": "boolean",
+}
+"""FineCR's EC1 definition and screener rules, plus Martian's skip list (``EXTRACT_BOT_SUGGESTIONS``)."""
+
+
+def classify_questions() -> dict[str, Question]:
+    taxonomy = "\n".join(
+        f"- {name} ({category}): {definition} Reviewer question: {question}"
+        for name, (category, definition, question) in CRITERIA.items()
+    )
+    return {
+        "criterion": {
+            "question": (
+                "Which criterion matches the comment's main request? Classify by the reviewer's main "
+                'intent, not by surface words such as "nit" or "suggest". Compare the two or three '
+                "closest criteria before answering. If the comment raises several concerns, pick its "
+                f"main one. Pick {NO_CRITERION!r} if none fits.\n{taxonomy}"
+            ),
+            "choices": [*CRITERIA, NO_CRITERION],
+        },
+        "defect": {
+            "question": (
+                "Does the comment point to a real defect that the change introduces, such as wrong "
+                "behavior, a crash, data loss or a missing case that breaks something, rather than a "
+                "style, naming, documentation, test or design preference?"
+            ),
+            "choices": "boolean",
+        },
+    }
+
+
+def link_questions(candidates: list[str]) -> dict[str, Question]:
+    questions: dict[str, Question] = {
+        "status": {
+            "question": (
+                "Did the developer's later commits resolve what the review comment asks for? Base the "
+                "answer on concrete evidence in the diffs, not on topic overlap. Answer 'not resolved' "
+                "when the evidence is unclear."
+            ),
+            "choices": ["resolved", "partially resolved", "not resolved"],
+        }
+    }
+    for i, sha in enumerate(candidates):
+        questions[f"commit_{i}"] = {
+            "question": f"Does commit {sha[:12]} contain a change that resolves the comment, fully or in part?",
+            "choices": "boolean",
+        }
+    return questions
+
+
+async def screen(model: DecisionModel, state: str) -> bool:
+    """FineCR's screener; an ``Uncertain`` answer is not actionable."""
+    result = await model.ask(state, {"actionable": SCREEN_QUESTION})
+    answer = result.answers["actionable"]
+    return not isinstance(answer, Uncertain) and bool(answer)
+
+
+async def classify(model: DecisionModel, state: str) -> tuple[str | None, bool | None]:
+    """(criterion, defect); None when the comment fits no criterion or the answer is ``Uncertain``."""
+    result = await model.ask(state, classify_questions())
+    criterion, defect = result.answers["criterion"], result.answers["defect"]
+    name = criterion if isinstance(criterion, str) and criterion in CRITERIA else None
+    return name, None if isinstance(defect, Uncertain) else bool(defect)
+
+
+async def link(model: DecisionModel, state: str, candidates: list[str]) -> Link:
+    if not candidates:
+        return Link(status="not resolved")
+    result = await model.ask(state, link_questions(candidates))
+    status = result.answers["status"]
+    if isinstance(status, Uncertain) or status not in ("resolved", "partially resolved"):
+        return Link(status="not resolved", candidates=candidates)
+    linked = [sha for i, sha in enumerate(candidates) if result.answers.get(f"commit_{i}") is True]
+    return Link(status=status, commits=linked, candidates=candidates)  # type: ignore[arg-type]
+
+
+# --- Context for the LLM steps ----------------------------------------------------------------
+
+
+def comment_state(record: PullRequestRecord, round_: ReviewRound, comment: Feedback) -> str:
+    """The comment with its PR, the round's commits and the round's other comments (FineCR's screener input)."""
+    messages = {c.sha: c.message for c in record.commits}
+    commits = "\n".join(f"- {sha[:12]}: {(messages.get(sha) or '').partition(chr(10))[0]}" for sha in round_.commits)
+    others = "\n".join(
+        f"- {c.feedback.author.login} ({c.feedback.kind}): {_clip(c.feedback.body, 500)}"
+        for c in round_.comments
+        if c.feedback.id != comment.id
+    )
+    return _clip(
+        f"{_pr_header(record)}\n"
+        f"<round_commits>\n{commits}\n</round_commits>\n\n"
+        f"{_comment_block(comment)}\n"
+        f"<other_comments_in_round>\n{others or '(none)'}\n</other_comments_in_round>",
+        MAX_STATE_CHARS,
+    )
+
+
+def link_candidates(comment: Feedback, round_: ReviewRound, clone: Path) -> tuple[list[str], bool]:
+    """Later commits that could resolve ``comment``: for an inline comment, those touching its file."""
+    later = round_.later_commits
+    if comment.kind == "inline" and comment.path:
+        later = [sha for sha in later if comment.path in _step_files(clone, round_, sha)]
+    return later[:MAX_CANDIDATES], len(later) > MAX_CANDIDATES
+
+
+def link_state(
+    record: PullRequestRecord, round_: ReviewRound, comment: LabeledComment, candidates: list[str], clone: Path
+) -> str:
+    """FineCR's linker input: the PR, the comment with its file, line and criterion, and each candidate's diff."""
+    feedback = comment.feedback
+    by_sha = {c.sha: c for c in record.commits}
+    blocks = []
+    for sha in candidates:
+        commit = by_sha.get(sha)
+        if commit is None:
+            header = f"commit {sha} (a later reviewed head; the diff is everything changed since the state before it)"
+        else:
+            header = (
+                f"commit {sha}\nauthor: {commit.author_login}\ndate: {commit.committed_at.isoformat()}\n"
+                f"message: {commit.message}"
+            )
+        base = round_.step_base(sha)
+        if feedback.kind == "inline" and feedback.path:
+            diff = _git(clone, "diff", base, sha, "--", feedback.path)
+        else:
+            diff = _cut_file_diffs(_git(clone, "diff", base, sha, "--", *round_.pr_files), MAX_GENERAL_FILE_DIFF_LINES)
+        blocks.append(f"<candidate>\n{header}\n<diff>\n{diff}\n</diff>\n</candidate>")
+    criterion = f"criterion: {comment.criterion}\n" if comment.criterion else ""
+    return _clip(
+        f"{_pr_header(record)}\n{_comment_block(feedback)}\n{criterion}\n<later_commits>\n"
+        + "\n".join(blocks)
+        + "\n</later_commits>",
+        MAX_STATE_CHARS,
+    )
+
+
+def _pr_header(record: PullRequestRecord) -> str:
+    return f"<pull_request>\ntitle: {record.title}\n\n{_clip(record.body, 4000)}\n</pull_request>\n"
+
+
+def _comment_block(comment: Feedback) -> str:
+    where = f"file: {comment.path}, line: {comment.line}\n" if comment.path else ""
+    hunk = f"<diff_hunk>\n{comment.diff_hunk}\n</diff_hunk>\n" if comment.diff_hunk else ""
+    thread = "".join(f"<earlier_reply>\n{_clip(t, 2000)}\n</earlier_reply>\n" for t in comment.thread)
+    return (
+        f"<review_comment kind={comment.kind!r} author={comment.author.login!r}>\n{where}{hunk}{thread}"
+        f"<text>\n{comment.body}\n</text>\n</review_comment>\n"
+    )
+
+
+def _cut_file_diffs(diff: str, limit: int) -> str:
+    parts = re.split(r"(?m)^(?=diff --git )", diff)
+    cut = []
+    for part in parts:
+        lines = part.splitlines()
+        cut.append(
+            "\n".join(lines[:limit] + ([f"... ({len(lines) - limit} more lines)"] if len(lines) > limit else []))
+        )
+    return "\n".join(p for p in cut if p)
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + f"\n... ({len(text) - limit} more characters)"
+
+
+# --- Compliance -------------------------------------------------------------------------------
+
+
+def compliance(
+    comment: LabeledComment, round_: ReviewRound, clone: Path, merge_sha: str, modern_sha: str | None
+) -> Compliance | None:
+    """Fix size and how much of the fix survives, for an acted-on comment."""
+    if comment.link is None or not comment.link.acted_on:
+        return None
+    inline = comment.feedback.kind == "inline" and comment.feedback.path
+    paths = [comment.feedback.path] if inline else round_.pr_files
+    fix_lines, added = 0, defaultdict(list)
+    for sha in comment.link.commits:
+        base = round_.step_base(sha)
+        for line in _git(clone, "diff", "--numstat", base, sha, "--", *paths).splitlines():
+            a, r, _ = line.split("\t", 2)
+            if a != "-":
+                fix_lines += int(a) + int(r)
+        diff = _git(clone, "diff", base, sha, "--", *paths)
+        path = ""
+        for line in diff.splitlines():
+            if match := _DIFF_FILE.match(line):
+                path = match.group(2)
+            elif line.startswith("+") and not line.startswith("+++") and len(line[1:].strip()) >= KEPT_LINE_MIN_CHARS:
+                added[path].append(line[1:].strip())
+    return Compliance(
+        fix_lines=fix_lines,
+        kept_at_merge=_kept_share(clone, merge_sha, added),
+        kept_on_main=_kept_share(clone, modern_sha, added) if modern_sha else None,
+    )
+
+
+def _kept_share(clone: Path, sha: str, added: dict[str, list[str]]) -> float | None:
+    total = kept = 0
+    for path, lines in added.items():
+        shown = subprocess.run(["git", "-C", str(clone), "show", f"{sha}:{path}"], capture_output=True, text=True)
+        present = {line.strip() for line in shown.stdout.splitlines()} if shown.returncode == 0 else set()
+        total += len(lines)
+        kept += sum(line in present for line in lines)
+    return round(kept / total, 3) if total else None
+
+
+def acted_on_by_severity(labels: Iterable[ReviewLabels]) -> dict[str, tuple[int, int]]:
+    """Strandly's kept-and-linked comments by its severity label: ``label -> (acted on, screened actionable)``.
+
+    A rate that stays flat across severities hints at blind compliance (Martian's planned check).
+    """
+    acted: Counter[str] = Counter()
+    total: Counter[str] = Counter()
+    for record in labels:
+        for round_ in record.rounds:
+            if round_.skipped:
+                continue
+            for c in round_.comments:
+                if c.feedback.author.type != AuthorType.STRANDLY or not c.actionable or c.link is None:
+                    continue
+                label = c.feedback.severity or "unlabeled"
+                total[label] += 1
+                acted[label] += c.link.acted_on
+    return {label: (acted[label], total[label]) for label in total}
+
+
+# --- Putting it together ----------------------------------------------------------------------
+
+
+@dataclass
+class Labelers:
+    """One decision model per step; they may be the same model."""
+
+    screener: DecisionModel
+    classifier: DecisionModel
+    linker: DecisionModel
+
+
+async def label_record_async(
+    record: PullRequestRecord, clones: Path, labelers: Labelers | None, modern_ref: str | None = "origin/HEAD"
+) -> ReviewLabels:
+    """Rounds, then screen, classify and link every eligible comment in rounds that aren't skipped.
+
+    With no ``labelers``, stops after the rounds and the eligibility rule.
+    """
+    clone = ensure_clone(record.repo, clones)
+    merge = record.merge_commit_sha or record.head_sha
+    ensure_commit(clone, merge)
+    rounds = extract_rounds(record)
+    measure_rounds(rounds, clone, pre_merge_sha(clone, merge))
+    modern = _git(clone, "rev-parse", f"{modern_ref}^{{commit}}").strip() if modern_ref else None
+
+    limit = asyncio.Semaphore(MAX_CONCURRENT_CALLS)
+
+    async def one(round_: ReviewRound, comment: LabeledComment, labelers: Labelers) -> None:
+        async with limit:
+            await label_comment(record, round_, comment, clone, labelers, merge, modern)
+
+    if labelers is not None:
+        await asyncio.gather(
+            *(one(r, c, labelers) for r in rounds if r.skipped is None for c in r.comments if c.dropped is None)
+        )
+    return ReviewLabels(
+        repo=record.repo,
+        pr=record.number,
+        title=record.title,
+        author=record.author,
+        merged_at=record.merged_at,
+        rounds=rounds,
+        modern_sha=modern,
+    )
+
+
+async def label_comment(
+    record: PullRequestRecord,
+    round_: ReviewRound,
+    comment: LabeledComment,
+    clone: Path,
+    labelers: Labelers,
+    merge: str,
+    modern: str | None,
+) -> None:
+    """Screen, classify, link and (for Strandly) check one comment, in place; stops at the first drop."""
+    state = comment_state(record, round_, comment.feedback)
+    comment.actionable = await screen(labelers.screener, state)
+    if not comment.actionable:
+        comment.dropped = "not actionable"
+        return
+    comment.criterion, comment.defect = await classify(labelers.classifier, state)
+    if comment.criterion is None:
+        comment.dropped = "fits no criterion"
+        return
+    comment.category = CRITERIA[comment.criterion][0]
+    candidates, cut = link_candidates(comment.feedback, round_, clone)
+    comment.link = await link(labelers.linker, link_state(record, round_, comment, candidates, clone), candidates)
+    comment.link.candidates_cut = cut
+    if not comment.link.acted_on:
+        comment.dropped = "not acted on"
+        return
+    if comment.feedback.author.type == AuthorType.STRANDLY:
+        comment.compliance = compliance(comment, round_, clone, merge, modern)
+
+
+def label_record(
+    record: PullRequestRecord, clones: Path, labelers: Labelers | None, modern_ref: str | None = "origin/HEAD"
+) -> ReviewLabels:
+    return run_async(lambda: label_record_async(record, clones, labelers, modern_ref))
+
+
+def _fetchable(clone: Path, sha: str) -> bool:
+    try:
+        ensure_commit(clone, sha)
+    except subprocess.CalledProcessError:
+        logger.warning("sha=<%s> | commit can't be fetched", sha)
+        return False
+    return True
+
+
+def _step_files(clone: Path, round_: ReviewRound, sha: str) -> set[str]:
+    return set(_git(clone, "diff", "--name-only", round_.step_base(sha), sha, "--", *round_.pr_files).split())
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout

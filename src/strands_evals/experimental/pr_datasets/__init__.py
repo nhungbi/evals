@@ -21,11 +21,13 @@ from .records import (
     Review,
     ReviewComment,
 )
+from .review_comments import CRITERIA, Labelers, ReviewLabels, ReviewRound, label_record
 from .store import load_records, save_records
 from .tagger import classify_author, tag_records
 
 __all__ = [
     "DENIED_HOSTS",
+    "CRITERIA",
     "Author",
     "ChangeProfile",
     "AuthorType",
@@ -43,12 +45,16 @@ __all__ = [
     "GitHubClient",
     "GitHubError",
     "IssueComment",
+    "Labelers",
     "LinkedIssue",
     "PullRequestRecord",
     "ReconstructionRequest",
     "Review",
     "ReviewComment",
+    "ReviewLabels",
+    "ReviewRound",
     "classify_author",
+    "label_record",
     "load_records",
     "mine_merged_prs",
     "modern_base",

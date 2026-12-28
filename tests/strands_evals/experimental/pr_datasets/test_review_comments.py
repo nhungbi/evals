@@ -1,0 +1,277 @@
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from strands.decisions import DecisionMetadata, DecisionModel, DecisionResult, Uncertain
+
+from strands_evals.experimental.pr_datasets import review_comments as rc
+from strands_evals.experimental.pr_datasets.records import (
+    Author,
+    AuthorType,
+    Commit,
+    IssueComment,
+    PullRequestRecord,
+    Review,
+    ReviewComment,
+)
+
+T0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+AUTHOR = Author(login="dev", association="MEMBER", type=AuthorType.HUMAN)
+REVIEWER = Author(login="rev", association="MEMBER", type=AuthorType.HUMAN)
+STRANDLY = Author(login="github-actions", type=AuthorType.STRANDLY)
+CI_BOT = Author(login="codecov", type=AuthorType.OTHER_BOT)
+
+
+def _at(minutes: int) -> datetime:
+    return T0 + timedelta(minutes=minutes)
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run([*GIT, "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _record(commits, reviews=(), inline=(), discussion=(), files=("a.py",), merge_sha=None) -> PullRequestRecord:
+    return PullRequestRecord(
+        repo="strands-agents/evals",
+        number=9,
+        url="u",
+        title="Add parse",
+        body="Adds parse().",
+        author=AUTHOR,
+        created_at=T0,
+        merged_at=_at(500),
+        base_ref="main",
+        base_sha="b",
+        head_sha=commits[-1].sha,
+        merge_commit_sha=merge_sha,
+        files=list(files),
+        commits=list(commits),
+        reviews=list(reviews),
+        review_comments=list(inline),
+        issue_comments=list(discussion),
+    )
+
+
+def _commit(sha, minutes, message="change"):
+    return Commit(sha=sha, committed_at=_at(minutes), message=message, author_login="dev")
+
+
+def _inline(id_, author, body, sha, minutes, path="a.py", reply_to=None):
+    return ReviewComment(
+        id=id_,
+        thread_id="t-" + (reply_to or id_),
+        author=author,
+        body=body,
+        path=path,
+        line=1,
+        diff_hunk="@@ -0,0 +1 @@\n+def parse(x):",
+        commit_sha=sha,
+        original_commit_sha=sha,
+        created_at=_at(minutes),
+        reply_to_id=reply_to,
+    )
+
+
+class ScriptedModel(DecisionModel):
+    """Answers with ``answer(state, questions)``; records every call."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.calls = []
+
+    async def _ask(self, state, questions, **kwargs):
+        self.calls.append((state, sorted(questions)))
+        return DecisionResult(answers=self.answer(state, questions), metadata=DecisionMetadata(latency_ms=1))
+
+
+def test_criteria_are_finecr_table_2():
+    assert len(rc.CRITERIA) == 14
+    assert {category for category, _, _ in rc.CRITERIA.values()} == {
+        "Design & Architecture",
+        "Correctness & Behavior",
+        "Readability, Maintainability & Standards",
+        "Testing & Verification",
+        "Risk & Non-Functional",
+    }
+    choices = rc.classify_questions()["criterion"]["choices"]
+    assert choices[-1] == rc.NO_CRITERION and len(choices) == 15
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("**Important**: races", "important"),
+        ("**Issue (Important)**: x", "issue (important)"),
+        ("**Suggestion** (coverage): y", "suggestion"),
+        ("Fixed in 9faf26f.", None),
+    ],
+)
+def test_strandly_severity(body, expected):
+    assert rc.strandly_severity(body) == expected
+
+
+def test_rounds_follow_the_commit_each_reviewer_saw():
+    commits = [_commit("c1", 0), _commit("c2", 60), _commit("c3", 120)]
+    record = _record(
+        commits,
+        reviews=[
+            Review(
+                id="r1",
+                author=REVIEWER,
+                state="COMMENTED",
+                body="Please add tests",
+                submitted_at=_at(10),
+                commit_sha="c1",
+            ),
+            Review(id="r2", author=REVIEWER, state="APPROVED", body="", submitted_at=_at(130), commit_sha="c3"),
+        ],
+        inline=[
+            _inline("i1", REVIEWER, "Handle None", "c1", 11),
+            _inline("i2", AUTHOR, "Done", "c1", 70, reply_to="i1"),
+            _inline("i3", STRANDLY, "**Important**: old head", "gone", 30),
+        ],
+        discussion=[
+            IssueComment(id="d1", author=REVIEWER, body="One more thing", created_at=_at(65)),
+            IssueComment(id="d2", author=CI_BOT, body="Coverage 90%", created_at=_at(66)),
+        ],
+    )
+
+    rounds = rc.extract_rounds(record)
+
+    assert [(r.head_sha, r.head_in_pr, r.commits, r.later_commits) for r in rounds] == [
+        ("c1", True, ["c1"], ["c2", "c3"]),
+        ("gone", False, ["gone"], ["c2", "c3"]),
+        ("c2", True, ["c2"], ["c3"]),
+    ]
+    first = {c.feedback.id: c.dropped for c in rounds[0].comments}
+    assert first == {"r1": None, "i1": None, "i2": "written by the PR author"}
+    assert rounds[0].comments[2].feedback.thread == ["rev: Handle None"]
+    assert rounds[1].comments[0].feedback.severity == "important"
+    assert {c.feedback.id: c.dropped for c in rounds[2].comments} == {
+        "d1": None,
+        "d2": "written by a bot other than Strandly",
+    }
+    assert rounds[1].step_base("c2") == "gone" and rounds[1].step_base("c3") == "c2"
+
+
+@pytest.fixture
+def pr_clone(tmp_path):
+    """main has a base commit; the PR adds parse() (c1), then fixes the None case after review (c2)."""
+    repo = tmp_path / "clone"
+    repo.mkdir()
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / "README.md").write_text("x\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "checkout", "-q", "-b", "pr")
+    (repo / "a.py").write_text("def parse(x):\n    return int(x)\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "add parse")
+    c1 = _git(repo, "rev-parse", "HEAD")
+    (repo / "b.py").write_text("UNRELATED = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "add b")
+    c_b = _git(repo, "rev-parse", "HEAD")
+    (repo / "a.py").write_text("def parse(x):\n    if x is None:\n        return None\n    return int(x)\n")
+    _git(repo, "commit", "-q", "-am", "handle None")
+    c2 = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+    return repo, c1, c_b, c2, _git(repo, "rev-parse", "HEAD")
+
+
+def _labeled(pr_clone, monkeypatch, screener_answer=True):
+    clone, c1, c_b, c2, merge = pr_clone
+    monkeypatch.setattr(rc, "ensure_clone", lambda repo, clones: clone)
+    record = _record(
+        [_commit(c1, 0), _commit(c_b, 30), _commit(c2, 60)],
+        inline=[
+            _inline("h1", REVIEWER, "parse(None) crashes", c1, 10),
+            _inline("s1", STRANDLY, "**Important**: parse(None) raises TypeError", c1, 11),
+        ],
+        discussion=[IssueComment(id="d1", author=STRANDLY, body="Looks good", created_at=_at(12))],
+        files=["a.py", "b.py"],
+        merge_sha=merge,
+    )
+
+    def screen(state, questions):
+        own_text = state.split("<text>\n", 1)[1].split("\n</text>", 1)[0]
+        return {"actionable": False if own_text == "Looks good" else screener_answer}
+
+    screener = ScriptedModel(screen)
+    classifier = ScriptedModel(lambda s, q: {"criterion": "Edge cases & failure scenarios", "defect": True})
+    linker = ScriptedModel(
+        lambda s, q: {"status": "resolved", **{k: c2[:12] in q[k]["question"] for k in q if k.startswith("commit_")}}
+    )
+    labelers = rc.Labelers(screener=screener, classifier=classifier, linker=linker)
+    labels = rc.label_record(record, clone.parent / "clones", labelers, modern_ref="main")
+    return labels, (screener, classifier, linker), (c1, c_b, c2)
+
+
+def test_label_record_screens_classifies_links_and_checks_strandly(pr_clone, monkeypatch):
+    labels, (screener, classifier, linker), (c1, c_b, c2) = _labeled(pr_clone, monkeypatch)
+
+    comments = {c.feedback.id: c for c in labels.rounds[0].comments}
+    assert sorted(c.feedback.id for c in labels.kept()) == ["h1", "s1"]
+    assert comments["d1"].dropped == "not actionable" and comments["d1"].criterion is None
+    human = comments["h1"]
+    assert (human.criterion, human.category, human.defect) == (
+        "Edge cases & failure scenarios",
+        "Correctness & Behavior",
+        True,
+    )
+    # The inline comment's candidates are only the commits that touch a.py, in order.
+    assert human.link.candidates == [c2] and human.link.commits == [c2] and human.link.acted_on
+    assert human.compliance is None
+    strandly = comments["s1"].compliance
+    assert strandly.fix_lines == 2 and strandly.kept_at_merge == 1.0 and strandly.kept_on_main == 1.0
+    assert len(screener.calls) == 3 and len(classifier.calls) == 2 and len(linker.calls) == 2
+    state = linker.calls[0][0]
+    assert "if x is None" in state and "UNRELATED" not in state
+    assert rc.acted_on_by_severity([labels]) == {"important": (1, 1)}
+
+
+def test_uncertain_screener_answer_is_not_actionable(pr_clone, monkeypatch):
+    labels, (_, classifier, linker), _ = _labeled(pr_clone, monkeypatch, screener_answer=Uncertain("unclear"))
+
+    assert labels.kept() == [] and classifier.calls == [] and linker.calls == []
+    assert {c.dropped for c in labels.rounds[0].comments} == {"not actionable"}
+
+
+def test_link_without_candidates_asks_nothing():
+    model = ScriptedModel(lambda s, q: {})
+    link = rc.run_async(lambda: rc.link(model, "state", []))
+    assert link.status == "not resolved" and not link.acted_on and model.calls == []
+
+
+def test_link_drops_commits_when_the_status_is_not_resolved():
+    model = ScriptedModel(lambda s, q: {"status": "not resolved", "commit_0": True})
+    link = rc.run_async(lambda: rc.link(model, "state", ["abc"]))
+    assert link.commits == [] and not link.acted_on
+
+
+def test_measure_rounds_skips_large_diffs(pr_clone, monkeypatch):
+    clone, c1, c_b, c2, merge = pr_clone
+    rounds = [
+        rc.ReviewRound(index=0, head_sha=c1, commits=[c1], later_commits=[c2, "f" * 40]),
+        rc.ReviewRound(index=1, head_sha=c2, commits=[c_b, c2], later_commits=[]),
+    ]
+    monkeypatch.setattr(rc, "MAX_ROUND_DIFF_LINES", 4)
+    monkeypatch.setattr(rc, "ensure_commit", _ensure_known(clone))
+
+    rc.measure_rounds(rounds, clone, _git(clone, "rev-parse", f"{merge}^1"))
+
+    assert (rounds[0].diff_lines, rounds[0].skipped) == (2, None)
+    assert rounds[0].later_commits == [c2], "a state that can't be fetched is dropped"
+    assert rounds[1].diff_lines == 5 and rounds[1].skipped == "diff over 4 lines"
+
+
+def _ensure_known(clone):
+    def ensure(repo, sha):
+        subprocess.run(
+            ["git", "-C", str(clone), "cat-file", "-e", f"{sha}^{{commit}}"], check=True, capture_output=True
+        )
+
+    return ensure
