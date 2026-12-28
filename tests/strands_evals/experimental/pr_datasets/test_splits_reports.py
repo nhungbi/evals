@@ -147,7 +147,8 @@ def test_review_report_macro_averages_overall_defects_and_criteria():
 
     report = reports.review_report(grades)
 
-    assert report.overall.recall == 0.5 and report.overall.precision == 0.5 and report.overall.cases == 3
+    assert (report.overall.recall, report.overall.precision, report.overall.cases) == (0.5, 0.5, 2)
+    assert report.overall.without_issues == 1
     assert report.defects.cases == 1 and report.by_criterion["Naming clarity"].correct_rate == 1.0
 
 
@@ -224,3 +225,14 @@ def test_a_date_only_cutoff_includes_that_day():
     assert splits.parse_cutoff("2026-12-10T12:00").tzinfo == timezone.utc
     with pytest.raises(ValueError, match="timezone-aware"):
         splits.assign_splits(records, datetime(2026, 12, 10))
+
+
+def test_empty_reports_say_no_data():
+    assert reports.fix_report([], {}).overall.passed is None
+    assert reports.address_report([], {}).overall.model_dump() == {
+        "cases": 0,
+        "solved_rate": None,
+        "correct_rate": None,
+        "mean_rsr": None,
+    }
+    assert reports.review_report([]).overall.precision is None

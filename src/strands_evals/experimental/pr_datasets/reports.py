@@ -27,7 +27,7 @@ K = TypeVar("K")
 
 class Rate(BaseModel):
     cases: int
-    passed: float
+    passed: float | None
     mean_score: float | None = None
 
 
@@ -46,7 +46,7 @@ def fix_report(cases: Sequence[FixCase], grades: Mapping[str, FixGrade]) -> FixR
         n = len(items)
         return Rate(
             cases=n,
-            passed=sum(g.passed for _, g in items) / n if n else 0.0,
+            passed=sum(g.passed for _, g in items) / n if n else None,
             mean_score=sum(g.score for _, g in items) / n if n else None,
         )
 
@@ -82,9 +82,9 @@ def review_report(grades: Sequence[Grade]) -> ReviewReport:
 
 class AddressSummary(BaseModel):
     cases: int
-    solved_rate: float
-    correct_rate: float
-    mean_rsr: float
+    solved_rate: float | None
+    correct_rate: float | None
+    mean_rsr: float | None
 
 
 class CriterionRSR(BaseModel):
@@ -108,9 +108,9 @@ def address_report(cases: Sequence[AddressCase], grades: Mapping[str, AddressGra
     n = len(normal)
     overall = AddressSummary(
         cases=n,
-        solved_rate=sum(g.solved for g, _ in normal) / n if n else 0.0,
-        correct_rate=sum(r.correct for _, r in normal) / n if n else 0.0,
-        mean_rsr=sum(r.rsr for _, r in normal) / n if n else 0.0,
+        solved_rate=sum(g.solved for g, _ in normal) / n if n else None,
+        correct_rate=sum(r.correct for _, r in normal) / n if n else None,
+        mean_rsr=sum(r.rsr for _, r in normal) / n if n else None,
     )
     per: dict[str, list[tuple[float, bool]]] = defaultdict(list)
     for _, r in normal:

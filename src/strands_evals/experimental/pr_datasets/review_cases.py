@@ -366,17 +366,19 @@ async def match_issues(
         result = await call(STAGE2_SYSTEM, prompt, _Decisions, [])
         decided: dict[str, list[int] | None] = {i.id: None for i in issues}
         for d in result.decisions:
-            if d.issue_id in decided and d.raised:
-                decided[d.issue_id] = sorted(
-                    {int(m[1:]) - 1 for m in d.matching_comments if re.fullmatch(r"G\d+", m)}
-                    & set(range(len(generated)))
-                )
+            named = {int(m[1:]) - 1 for m in d.matching_comments if re.fullmatch(r"G\d+", m)} & set(
+                range(len(generated))
+            )
+            # A run raises an issue only by naming a comment that raises it, so recall and precision agree.
+            if d.issue_id in decided and d.raised and named:
+                decided[d.issue_id] = sorted(named)
         runs.append(decided)
     raised = [i.id for i in issues if sum(run[i.id] is not None for run in runs) >= 2]
     matches = {}
     for issue_id in raised:
         votes = Counter(g for run in runs for g in run[issue_id] or [])
-        matches[issue_id] = sorted(g for g, n in votes.items() if n >= 2)
+        # Comments 2 of 3 runs name; when the runs named different ones, every one a raising run named.
+        matches[issue_id] = sorted(g for g, n in votes.items() if n >= 2) or sorted(votes)
     return MatchResult(raised=raised, matches=matches, runs=runs)
 
 
@@ -476,24 +478,32 @@ def _score(
 
 
 class Summary(BaseModel):
+    """Macro averages; every rate is None when no case counts.
+
+    Attributes:
+        without_issues: Cases left with no issue (after leave-producer-out), which no average counts.
+    """
+
     cases: int
-    correct_rate: float
+    correct_rate: float | None
     recall: float | None
-    precision: float
+    precision: float | None
     judged_precision: float | None
+    without_issues: int = 0
 
 
 def summarize(scores: Sequence[Score]) -> Summary:
-    """Macro averages over cases; cases with recall None are left out of the recall average."""
-    recalls = [s.recall for s in scores if s.recall is not None]
-    judged = [s.judged_precision for s in scores if s.judged_precision is not None]
-    n = len(scores)
+    """Macro averages over cases that have an issue to find; the rest are counted in ``without_issues``."""
+    counted = [s for s in scores if s.recall is not None]
+    judged = [s.judged_precision for s in counted if s.judged_precision is not None]
+    n = len(counted)
     return Summary(
         cases=n,
-        correct_rate=sum(s.correct for s in scores) / n if n else 0.0,
-        recall=sum(recalls) / len(recalls) if recalls else None,
-        precision=sum(s.precision for s in scores) / n if n else 0.0,
+        correct_rate=sum(s.correct for s in counted) / n if n else None,
+        recall=sum(s.recall for s in counted if s.recall is not None) / n if n else None,
+        precision=sum(s.precision for s in counted) / n if n else None,
         judged_precision=sum(judged) / len(judged) if judged else None,
+        without_issues=len(scores) - n,
     )
 
 

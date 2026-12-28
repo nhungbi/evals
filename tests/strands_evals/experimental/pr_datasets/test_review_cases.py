@@ -188,7 +188,7 @@ def test_no_generated_comments_scores_zero_and_empty_reference_has_no_recall():
     no_issues = rv.score_case("y", [], 2, rv.MatchResult(raised=[], matches={}))
     assert no_issues.overall.recall is None
     summary = rv.summarize([empty.overall, no_issues.overall])
-    assert summary.recall == 0.0 and summary.cases == 2
+    assert (summary.recall, summary.cases, summary.without_issues) == (0.0, 1, 1)
 
 
 def test_grade_review_excludes_producers_and_judges_unmatched_comments(tmp_path):
@@ -453,3 +453,25 @@ def test_build_review_cases_keeps_only_linked_comments_and_records_producers(tmp
     assert "reference" in as_case.metadata and "diff" not in as_case.metadata
     tree = rv.checkout(case, tmp_path / "clones", tmp_path / "co")
     assert (tree / "a.py").is_file() and (tmp_path / "co" / "review.patch").read_text() == case.diff
+
+
+def test_an_issue_counts_as_raised_only_with_a_comment_that_raises_it():
+    issues = [_issue("R1", ["a"])]
+    generated = [rv.GeneratedComment(body=f"g{i}") for i in range(3)]
+    spread = Scripted(_Decisions=[_decisions(R1=["G1"]), _decisions(R1=["G2"]), _decisions(R1=["G3"])])
+    result = run_async(lambda: rv.match_issues(spread, issues, generated))
+    assert result.raised == ["R1"] and result.matches == {"R1": [0, 1, 2]}
+
+    empty = Scripted(_Decisions=[_decisions(R1=[]), _decisions(R1=[]), _decisions(R1=["G1"])])
+    assert run_async(lambda: rv.match_issues(empty, issues, generated)).raised == []
+
+
+def test_summaries_of_nothing_are_none():
+    assert rv.summarize([]).model_dump() == {
+        "cases": 0,
+        "correct_rate": None,
+        "recall": None,
+        "precision": None,
+        "judged_precision": None,
+        "without_issues": 0,
+    }
