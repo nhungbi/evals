@@ -82,3 +82,7 @@ def test_dashboard_shows_each_step_and_escapes_pr_text(tmp_path):
     second = {s["name"]: s for s in rows[2]["steps"]}
     assert second["Fix pre-check"]["status"] == "skipped" and second["Review rounds"]["status"] == "skipped"
     assert second["Split"]["summary"] == "train: written by Strandly"
+    models = _data(page)["step_models"]
+    assert set(models) <= set(steps), "model badges only name real steps"
+    assert [m["kind"] for m in models["Review rounds"]] == ["DecisionModel"]
+    assert {m["kind"] for m in models["Review cases"] if m.get("to_convert")} == {"DecisionModel"}

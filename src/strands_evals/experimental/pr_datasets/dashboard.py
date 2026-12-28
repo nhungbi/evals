@@ -23,6 +23,26 @@ from .store import load_records
 
 COMMENT_PREVIEW_CHARS = 280
 
+STEP_MODELS: dict[str, list[dict[str, Any]]] = {
+    "Fix case": [
+        {"kind": "container", "for": "build and 3 reruns"},
+        {"kind": "Agent", "for": "statement for a PR with no linked issue"},
+        {"kind": "DecisionModel", "for": "3 quality judges"},
+    ],
+    "Review rounds": [{"kind": "DecisionModel", "for": "screener, labeler, linker"}],
+    "Review cases": [
+        {"kind": "Agent", "for": "issue list; reading the repo for the right-or-wrong judge"},
+        {"kind": "DecisionModel", "for": "issue matching; right-or-wrong verdict", "to_convert": True},
+    ],
+    "Address-review cases": [
+        {"kind": "Agent", "for": "RRSJ checklist"},
+        {"kind": "DecisionModel", "for": "RRSJ requirement judge; push-back judge", "to_convert": True},
+        {"kind": "container", "for": "resolution tests"},
+    ],
+}
+"""What runs each step: every classification is a ``DecisionModel``; ``to_convert`` marks one the code still
+runs as an Agent."""
+
 
 def build_dashboard(
     store: Path,
@@ -101,6 +121,7 @@ def dashboard_data(
             "review_cases": review_cases is not None,
             "address_cases": address_cases is not None,
         },
+        "step_models": STEP_MODELS,
         "rows": rows,
     }
 
@@ -273,10 +294,10 @@ _PAGE = """<!doctype html>
 <title>PR dataset pipeline</title>
 <style>
 :root { --bg:#fff; --text:#1f2328; --card:#f6f8fa; --border:#d0d7de; --muted:#59636e; --accent:#0969da;
-        --ok:#1a7f37; --warn:#9a6700; --danger:#cf222e; --info:#0969da; }
+        --ok:#1a7f37; --warn:#9a6700; --danger:#cf222e; --info:#0969da; --agent:#8250df; }
 @media (prefers-color-scheme: dark) {
   :root { --bg:#0d1117; --text:#e6edf3; --card:#161b22; --border:#30363d; --muted:#9198a1; --accent:#4493f8;
-          --ok:#3fb950; --warn:#d29922; --danger:#f85149; --info:#4493f8; }
+          --ok:#3fb950; --warn:#d29922; --danger:#f85149; --info:#4493f8; --agent:#ab7df8; }
 }
 * { box-sizing: border-box; }
 body { margin:0; font:14px/1.45 ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--text); }
@@ -289,6 +310,14 @@ h1 { font-size:18px; margin:0 0 4px; }
 .stage b { font-size:18px; display:block; }
 .bar { height:4px; border-radius:2px; background:var(--border); margin-top:6px; overflow:hidden; }
 .bar span { display:block; height:100%; background:var(--accent); }
+.badges { margin-top:6px; }
+.badge { display:inline-block; font-size:10.5px; border:1px solid; border-radius:8px; padding:0 6px;
+         margin:0 3px 2px 0; background:var(--bg); }
+.badge.DecisionModel { color:var(--info); border-color:var(--info); }
+.badge.Agent { color:var(--agent); border-color:var(--agent); }
+.badge.container { color:var(--warn); border-color:var(--warn); }
+.badge.to-convert { border-style:dashed; }
+.models-legend { padding:0 20px; font-size:12px; color:var(--muted); }
 .filters { display:flex; gap:8px; flex-wrap:wrap; padding:8px 20px; align-items:center; }
 select, input { font:inherit; background:var(--bg); color:var(--text); border:1px solid var(--border);
                 border-radius:6px; padding:5px 8px; }
@@ -336,6 +365,12 @@ tr.detail td { background:var(--card); color:var(--text); }
   <div class="muted" id="meta"></div>
 </header>
 <div class="funnel" id="funnel"></div>
+<div class="models-legend">
+  <span class="badge DecisionModel">DecisionModel</span>classifies ·
+  <span class="badge DecisionModel to-convert">DecisionModel</span>classifies; the code still runs it as an Agent ·
+  <span class="badge Agent">Agent</span>writes text or uses repo tools ·
+  <span class="badge container">container</span>needs Docker or Finch
+</div>
 <div class="filters">
   <select id="f-repo" aria-label="Repository"></select>
   <select id="f-author" aria-label="Author type"></select>
@@ -370,6 +405,17 @@ const el = (tag, attrs = {}, ...kids) => {
   return n;
 };
 const chip = (text, cls = "") => el("span", {class: "chip " + cls, text});
+function badges(name) {
+  const models = DATA.step_models[name] || [];
+  if (!models.length) return null;
+  const box = el("div", {class: "badges"});
+  for (const m of models) {
+    const note = m.to_convert ? " (the code still runs it as an Agent)" : "";
+    box.append(el("span", {class: "badge " + m.kind + (m.to_convert ? " to-convert" : ""), text: m.kind,
+                           title: m.for + note}));
+  }
+  return box;
+}
 
 document.getElementById("meta").textContent =
   `${rows.length} PRs · generated ${DATA.generated}` +
@@ -389,7 +435,7 @@ function funnel() {
       el("span", {class: "muted", text: notRun ? "not run" : `of ${rows.length} PRs`}));
     const bar = el("div", {class: "bar"}); const fill = el("span");
     fill.style.width = notRun ? "0" : (100 * passed / Math.max(rows.length, 1)) + "%";
-    bar.append(fill); stage.append(bar); box.append(stage);
+    bar.append(fill); stage.append(bar, badges(name) || ""); box.append(stage);
   });
 }
 
@@ -426,7 +472,7 @@ function detail(r) {
   for (const s of r.steps) {
     const ul = el("ul"); for (const d of s.details) ul.append(el("li", {text: d}));
     grid.append(el("div", {class: "stepbox " + s.status}, el("h4", {text: s.name}),
-      el("div", {text: s.summary}), s.details.length ? ul : null));
+      el("div", {text: s.summary}), s.details.length ? ul : null, badges(s.name)));
   }
   td.append(grid);
   const info = [];
@@ -473,7 +519,8 @@ function render() {
       : el("span", {text: "#" + r.number});
     const tr = el("tr", {class: "pr"},
       el("td", {}, link, el("div", {class: "muted", text: r.repo.split("/")[1]})),
-      el("td", {text: r.title}), el("td", {text: r.author}), el("td", {class: "nowrap", text: r.merged_at}), tags, el("td", {}, steps));
+      el("td", {text: r.title}), el("td", {text: r.author}), el("td", {class: "nowrap", text: r.merged_at}),
+      tags, el("td", {}, steps));
     let open = null;
     tr.addEventListener("click", e => {
       if (e.target.tagName === "A") return;
