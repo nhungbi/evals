@@ -5,7 +5,7 @@ Build a pipeline that turns merged strands PRs into three datasets for Strandly,
 **Data source:** public `strands-agents` repos on GitHub only. No private or staging repos.
 
 **Pilot scope:** two repos:
-- `strands-agents/sdk-python`, the `strands-py` package only. It's a monorepo, so PRs that touch only other packages (`strands-ts`, `strands-rs`, `harness-*`, `site`) are skipped for now.
+- `strands-agents/harness-sdk` (renamed from `sdk-python`; GitHub redirects the old name), the `strands-py` package only. It's a monorepo, so PRs that touch only other packages (`strands-ts`, `strands-rs`, `harness-*`, `site`) are skipped for now.
 - `strands-agents/evals`. Its `pyproject.toml` has version ranges and no Python lock file, and it depends on `strands-agents>=1.67.0`, so date pinning also has to pin the SDK version it installs.
 
 Other public repos come after the pilot works end to end.
@@ -140,9 +140,16 @@ Each phase ends with something that runs on a few real PRs from both pilot repos
 3. Check a container runtime is available where the pipeline will run (see open question 2).
 
 **Phase 1: Mine and tag**
-1. PR miner for `strands-agents/sdk-python` and `strands-agents/evals`, saved as JSON per PR. For sdk-python, keep only PRs that touch `strands-py/`.
+1. PR miner for `strands-agents/harness-sdk` and `strands-agents/evals`, saved as JSON per PR. For harness-sdk, keep only PRs that touch `strands-py/`.
 2. Tagger: author type, `author_association`, merge date, related PRs.
 3. Done when: 50 recent merged PRs from each repo are saved with tags, and Strandly's `github-actions[bot]` reviews are told apart from other Actions messages.
+
+Status: done. `miner.py`, `tagger.py`, `store.py`, `records.py`, run with:
+
+    python -m strands_evals.experimental.pr_datasets mine --repo strands-agents/evals --limit 50 --out DIR
+    python -m strands_evals.experimental.pr_datasets mine --repo strands-agents/harness-sdk --limit 50 --path-prefix strands-py/ --out DIR
+
+`github-actions[bot]` messages count as Strandly unless they start with a known CI heading (`tagger.CI_MESSAGE_PREFIXES`). On the 2026-12-28 run, that rule marked 7 Documentation Preview messages as CI and 471 messages as Strandly.
 
 **Phase 2: Environments**
 1. Date-pinned dependency resolver for `strands-py` and `evals`, including the `strands-agents` version `evals` installs.

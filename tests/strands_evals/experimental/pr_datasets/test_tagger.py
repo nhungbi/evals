@@ -1,0 +1,93 @@
+from datetime import datetime, timezone
+
+import pytest
+
+from strands_evals.experimental.pr_datasets import (
+    Author,
+    AuthorType,
+    IssueComment,
+    LinkedIssue,
+    PullRequestRecord,
+    classify_author,
+    tag_records,
+)
+
+NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+
+def _record(number: int, repo: str = "strands-agents/evals", body: str = "", issues: tuple[int, ...] = ()):
+    return PullRequestRecord(
+        repo=repo,
+        number=number,
+        url=f"https://github.com/{repo}/pull/{number}",
+        title=f"PR {number}",
+        body=body,
+        author=Author(login="alice"),
+        created_at=NOW,
+        merged_at=NOW,
+        base_ref="main",
+        base_sha="base",
+        head_sha="head",
+        linked_issues=[LinkedIssue(repo=repo, number=n, title="t", body="b", url="u", created_at=NOW) for n in issues],
+    )
+
+
+@pytest.mark.parametrize(
+    ("login", "body", "expected"),
+    [
+        ("alice", "", AuthorType.HUMAN),
+        (None, "", AuthorType.HUMAN),
+        ("strandly-the-agent", "", AuthorType.STRANDLY),
+        ("github-actions[bot]", "**Assessment**: Approve", AuthorType.STRANDLY),
+        ("github-actions[bot]", "Fixed in `abc123`.", AuthorType.STRANDLY),
+        ("github-actions[bot]", "## Documentation Preview Ready\nlink", AuthorType.OTHER_BOT),
+        ("github-actions[bot]", "\n<!-- catalog-editorial-review -->\nx", AuthorType.OTHER_BOT),
+        ("codecov[bot]", "coverage", AuthorType.OTHER_BOT),
+    ],
+)
+def test_classify_author(login, body, expected):
+    assert classify_author(login, body) == expected
+
+
+def test_tags_every_author_using_its_own_body():
+    record = _record(1)
+    record.issue_comments = [
+        IssueComment(
+            id="a", author=Author(login="github-actions[bot]"), body="**Assessment**: Comment", created_at=NOW
+        ),
+        IssueComment(
+            id="b", author=Author(login="github-actions[bot]"), body="## Documentation Preview Ready", created_at=NOW
+        ),
+    ]
+
+    tag_records([record])
+
+    assert record.author.type == AuthorType.HUMAN
+    assert [c.author.type for c in record.issue_comments] == [AuthorType.STRANDLY, AuthorType.OTHER_BOT]
+
+
+def test_prs_closing_the_same_issue_are_related():
+    a, b, c = _record(1, issues=(9,)), _record(2, issues=(9,)), _record(3, issues=(8,))
+
+    tag_records([a, b, c])
+
+    assert (a.related_prs, b.related_prs, c.related_prs) == ([2], [1], [])
+
+
+def test_a_reference_by_number_or_url_relates_both_ways():
+    a = _record(1, body="Follow-up to #2 and https://github.com/strands-agents/evals/pull/3")
+    b, c = _record(2), _record(3)
+
+    tag_records([a, b, c])
+
+    assert (a.related_prs, b.related_prs, c.related_prs) == ([2, 3], [1], [1])
+
+
+def test_references_ignore_unmined_numbers_self_and_other_repos():
+    a = _record(1, body="see #1, #99 and other/repo#2")
+    b = _record(2, repo="strands-agents/harness-sdk", issues=(9,))
+    c = _record(3, issues=(9,))
+
+    tag_records([a, b, c])
+
+    assert (a.related_prs, b.related_prs, c.related_prs) == ([], [], [])
