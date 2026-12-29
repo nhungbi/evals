@@ -506,6 +506,22 @@ def test_an_issue_counts_as_raised_only_with_a_comment_that_raises_it():
     assert run_async(lambda: rv.match_issues(empty, issues, generated)).raised == []
 
 
+def test_leave_producer_out_hides_the_producers_text_and_keeps_emptied_cases_for_precision(tmp_path):
+    reference = [_ref("c1"), _ref("c2", producer="strandly")]
+    case = _case(reference, issues=[_issue("R1", ["c1", "c2"], producers=["human", "strandly"])])
+    matcher = Decider(*[_raises(R1=["G1"])] * 3)
+
+    run_async(lambda: rv.grade_review(matcher, case, [rv.GeneratedComment(body="g")], excluded_producers=["strandly"]))
+
+    state = matcher.calls[0][0]
+    assert "comment c1" in state and "comment c2" not in state, "the excluded producer's text never reaches stage 2"
+    emptied = rv.Score(correct=False, recall=None, precision=0.0, judged_precision=0.0)
+    found = rv.Score(correct=True, recall=1.0, precision=1.0, judged_precision=1.0)
+    summary = rv.summarize([emptied, found])
+    assert (summary.recall, summary.precision, summary.judged_precision) == (1.0, 0.5, 0.5)
+    assert (summary.cases, summary.without_issues) == (1, 1)
+
+
 def test_summaries_of_nothing_are_none():
     assert rv.summarize([]).model_dump() == {
         "cases": 0,

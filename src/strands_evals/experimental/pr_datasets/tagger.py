@@ -8,6 +8,9 @@ from .records import Author, AuthorType, PullRequestRecord
 STRANDLY_LOGINS = frozenset({"strandly-the-agent"})
 """Accounts that only Strandly posts from."""
 
+STRANDLY_CO_AUTHOR = re.compile(r"^\s*Co-authored-by:.*\bstrandly\b", re.IGNORECASE | re.MULTILINE)
+"""A ``Co-authored-by`` trailer naming Strandly ("Strandly (The Agent) <strands-agents+strandly@amazon.com>")."""
+
 ACTIONS_BOT = "github-actions[bot]"
 """Strandly's automated reviews and replies post from this account, as do some CI jobs."""
 
@@ -48,8 +51,11 @@ def classify_author(login: str | None, body: str = "") -> AuthorType:
 
 
 def tag_records(records: list[PullRequestRecord]) -> None:
-    """Set ``Author.type`` everywhere and fill ``related_prs``, in place."""
+    """Set ``Author.type`` everywhere, ``strandly_commits`` and ``related_prs``, in place."""
     for record in records:
+        record.strandly_commits = any(
+            c.author_login in STRANDLY_LOGINS or STRANDLY_CO_AUTHOR.search(c.message) for c in record.commits
+        )
         # The body rule splits github-actions[bot] comments; a PR it opens is a workflow's, not Strandly's.
         login = record.author.login
         record.author.type = AuthorType.OTHER_BOT if login == ACTIONS_BOT else classify_author(login)

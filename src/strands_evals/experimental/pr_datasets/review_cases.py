@@ -16,9 +16,11 @@
   defects-only score over issues with a defect flag. Strict precision counts every unmatched
   comment as wrong. Judge-checked precision also counts unmatched comments the right-or-wrong
   judge accepts (LangChain, ReviewBench augmented).
-- **Leave-producer-out (ReviewBench JUDGING.md):** issues whose comments all come from excluded
-  producers are removed before matching. A case left with no issue has recall None and is left
-  out of every average.
+- **Leave-producer-out (ReviewBench JUDGING.md):** excluded producers' comments are removed before
+  matching, so the matcher never sees their text, and so are issues whose comments all come from
+  them. A case left with no issue is still scored for precision, but not for CorrectRate or recall.
+  Unlike JUDGING.md, which removes each finding, issues are derived once, so an issue that keeps
+  one of its comments keeps the wording stage 1 wrote from all of them.
 - **Right-or-wrong judge (CRJudgeBench):** an agent with read-only tools over the checkout and the
   review patch checks one comment's technical claims, told to read the patch before deciding code
   is missing, and reports its evidence; a ``DecisionModel`` then decides from that evidence whether
@@ -543,7 +545,9 @@ class Summary(BaseModel):
     """Macro averages; every rate is None when no case counts.
 
     Attributes:
-        without_issues: Cases left with no issue (after leave-producer-out), which no average counts.
+        cases: Cases with an issue to find, which the CorrectRate and recall averages cover.
+        without_issues: Cases left with no issue (after leave-producer-out). They count only for precision and
+            judge-checked precision.
     """
 
     cases: int
@@ -555,15 +559,16 @@ class Summary(BaseModel):
 
 
 def summarize(scores: Sequence[Score]) -> Summary:
-    """Macro averages over cases that have an issue to find; the rest are counted in ``without_issues``."""
+    """Macro averages. CorrectRate and recall cover cases with an issue to find (``cases``); a case left with
+    none (``without_issues``, e.g. after leave-producer-out) still counts for precision, as in ReviewBench."""
     counted = [s for s in scores if s.recall is not None]
-    judged = [s.judged_precision for s in counted if s.judged_precision is not None]
+    judged = [s.judged_precision for s in scores if s.judged_precision is not None]
     n = len(counted)
     return Summary(
         cases=n,
         correct_rate=sum(s.correct for s in counted) / n if n else None,
         recall=sum(s.recall for s in counted if s.recall is not None) / n if n else None,
-        precision=sum(s.precision for s in counted) / n if n else None,
+        precision=sum(s.precision for s in scores) / len(scores) if scores else None,
         judged_precision=sum(judged) / len(judged) if judged else None,
         without_issues=len(scores) - n,
     )
@@ -748,7 +753,9 @@ async def grade_review(
         raise ValueError("the right-or-wrong judge needs the checkout (tree)")
     generated = list(generated)[:MAX_GENERATED_COMMENTS]
     issues = exclude_producers(case.issues, excluded_producers)
-    result = await match_issues(matcher, issues, generated, tree, reference=case.reference)
+    # ReviewBench removes an excluded producer's findings before matching, so its text never reaches the matcher.
+    reference = [c for c in case.reference if not c.producer.startswith(tuple(excluded_producers))]
+    result = await match_issues(matcher, issues, generated, tree, reference=reference)
     verdicts: dict[int, Trust] = {}
     errors: dict[int, str] = {}
     if judge is not None and tree is not None:

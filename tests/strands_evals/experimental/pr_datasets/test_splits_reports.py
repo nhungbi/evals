@@ -80,6 +80,13 @@ def test_a_pr_public_before_the_cutoff_goes_to_training_even_if_merged_after():
     )
 
 
+def test_a_human_pr_with_strandly_commits_goes_to_training():
+    record = _pr(1, 15)
+    record.strandly_commits = True
+    decision = splits.assign_splits([record], CUTOFF)[("o/r", 1)]
+    assert (decision.split, decision.reason) == ("train", "Strandly wrote or co-authored a commit")
+
+
 def test_case_split_needs_the_pr_side_the_case_gate_and_a_clean_memorization_check():
     test_side = splits.SplitDecision(repo="o/r", pr=1, split="test", reason="r")
     clean = splits.MemorizationCheck(case_id="c", severity="weak", probes=[])

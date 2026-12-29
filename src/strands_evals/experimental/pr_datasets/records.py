@@ -121,3 +121,5 @@ class PullRequestRecord(BaseModel):
     linked_issues: list[LinkedIssue] = Field(default_factory=list)
     truncated: list[str] = Field(default_factory=list)
     related_prs: list[int] = Field(default_factory=list)
+    strandly_commits: bool = False
+    """Set by the tagger: Strandly wrote or co-authored at least one of the PR's commits."""

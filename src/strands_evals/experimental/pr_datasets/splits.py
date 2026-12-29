@@ -1,8 +1,8 @@
 """Train/test split and the memorization check (plan Phase 9).
 
-PRs first made public after the evaluated model's training cutoff and not written by Strandly go to the
-test set: a PR's diff is public from the moment it is opened (or from its first commit, when that is
-older and was pushed first), so merging after the cutoff isn't enough;
+PRs first made public after the evaluated model's training cutoff go to the test set unless Strandly wrote
+the PR or wrote or co-authored one of its commits. A PR's diff is public from the moment it is opened (or
+from its first commit, when that is older and was pushed first), so merging after the cutoff isn't enough;
 related PRs (``tagger``: same closing issue, or one names the other and they share a file) stay on one
 side. The memorization check is a smaller, fixed version of OpenAI's SWE-bench Verified probing; plan.md
 Phase 9 describes both.
@@ -89,6 +89,8 @@ def _own_reason(record: PullRequestRecord, cutoff: datetime) -> str | None:
     day = cutoff.date().isoformat()
     if record.author.type == AuthorType.STRANDLY:
         return "written by Strandly"
+    if record.strandly_commits:  # its reference patch holds code Strandly wrote
+        return "Strandly wrote or co-authored a commit"
     if record.merged_at <= cutoff:
         return f"merged on or before {day}"
     if record.created_at <= cutoff:

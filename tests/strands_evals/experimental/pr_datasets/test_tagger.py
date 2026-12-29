@@ -5,6 +5,7 @@ import pytest
 from strands_evals.experimental.pr_datasets import (
     Author,
     AuthorType,
+    Commit,
     IssueComment,
     LinkedIssue,
     PullRequestRecord,
@@ -145,3 +146,15 @@ def test_which_reference_forms_count(body, related):
     tag_records([a, b])
 
     assert a.related_prs == ([2] if related else [])
+
+
+def test_strandly_commits_are_flagged_by_author_or_co_author_trailer():
+    trailer = "fix\n\nCo-authored-by: Strandly (The Agent) <strands-agents+strandly@amazon.com>"
+    by_trailer, by_author, human = _record(1), _record(2), _record(3)
+    by_trailer.commits = [Commit(sha="a", committed_at=NOW, message=trailer, author_login="sam")]
+    by_author.commits = [Commit(sha="b", committed_at=NOW, message="fix", author_login="strandly-the-agent")]
+    human.commits = [Commit(sha="c", committed_at=NOW, message="Co-authored-by: Pat <pat@x.com>", author_login="pat")]
+
+    tag_records([by_trailer, by_author, human])
+
+    assert (by_trailer.strandly_commits, by_author.strandly_commits, human.strandly_commits) == (True, True, False)
