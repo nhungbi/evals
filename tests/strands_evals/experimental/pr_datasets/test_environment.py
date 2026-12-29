@@ -214,3 +214,44 @@ def test_ensure_clone_fetches_once_and_survives_a_failed_fetch(tmp_path, monkeyp
         assert env.ensure_clone("o/r", tmp_path) == tmp_path / "o__r"
 
     assert len(calls) == 2, "the failed fetch is retried once, then the clone counts as fetched"
+
+
+def test_denylist_blocks_the_host_that_serves_pr_diffs():
+    assert {"patch-diff.githubusercontent.com", "gist.github.com", "githubusercontent.com"} <= set(env.DENIED_HOSTS)
+
+
+def test_an_agent_image_that_hides_files_gets_its_own_tag():
+    spec = env.EnvironmentSpec(repo="o/r", start_sha="a" * 40, start_date=datetime(2026, 12, 1, tzinfo=timezone.utc))
+    hiding = spec.model_copy(update={"hidden_paths": ["tests/test_a.py"]})
+    assert spec.base_tag == hiding.base_tag, "the grading image is the same"
+    assert spec.agent_tag != hiding.agent_tag, "env-check's image (nothing hidden) can't replace a case's"
+    assert hiding.agent_tag == hiding.model_copy(update={"hidden_paths": ["tests/test_a.py"]}).agent_tag
+
+
+class FailingBuild(FakeRuntime):
+    def build(self, context, tag):
+        raise subprocess.CalledProcessError(1, ["docker", "build"])
+
+
+def test_a_failed_build_is_reported_not_raised(clone, tmp_path, monkeypatch):
+    monkeypatch.setattr(env, "ensure_clone", lambda repo, clones: clone)
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    record = PullRequestRecord(
+        repo="strands-agents/harness-sdk",
+        number=7,
+        url="u",
+        title="t",
+        body="",
+        author=Author(login="a"),
+        created_at=now,
+        merged_at=now,
+        base_ref="main",
+        base_sha="b",
+        head_sha="h",
+        merge_commit_sha=_git(clone, "rev-parse", "HEAD"),
+    )
+
+    check = env.check_environment(record, tmp_path / "clones", tmp_path / "work", FailingBuild([]))
+
+    assert (check.base_exit, check.agent_exit, check.tests_ran) == (env.BUILD_FAILED, env.BUILD_FAILED, False)
+    assert check.error.startswith("image build failed")

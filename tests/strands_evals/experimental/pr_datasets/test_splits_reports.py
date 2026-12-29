@@ -7,7 +7,7 @@ from strands_evals.experimental.pr_datasets import address_review as ar
 from strands_evals.experimental.pr_datasets import reports, splits
 from strands_evals.experimental.pr_datasets import review_cases as rv
 from strands_evals.experimental.pr_datasets.fix_cases import FixCase, FixGrade
-from strands_evals.experimental.pr_datasets.records import Author, AuthorType, PullRequestRecord
+from strands_evals.experimental.pr_datasets.records import Author, AuthorType, Commit, PullRequestRecord
 from strands_evals.experimental.pr_datasets.review_comments import (
     Feedback,
     LabeledComment,
@@ -63,6 +63,21 @@ def test_split_by_date_strandly_to_training_and_related_groups_together():
     assert decisions[("o/r", 3)].reason == "written by Strandly"
     assert decisions[("o/r", 4)].reason == "related PR #6: merged on or before 2026-12-10"
     assert decisions[("o/r", 4)].group == [4, 5, 6] and decisions[("o/r", 7)].group == [7]
+
+
+def test_a_pr_public_before_the_cutoff_goes_to_training_even_if_merged_after():
+    opened_early, early_commit, clean = _pr(1, 15), _pr(2, 15), _pr(3, 15)
+    opened_early.created_at = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    early_commit.commits = [Commit(sha="s", committed_at=datetime(2026, 11, 17, tzinfo=timezone.utc), message="m")]
+
+    decisions = splits.assign_splits([opened_early, early_commit, clean], CUTOFF)
+
+    assert decisions[("o/r", 1)].reason == "opened on or before 2026-12-10"
+    assert decisions[("o/r", 2)].reason == "has a commit from on or before 2026-12-10"
+    assert (decisions[("o/r", 3)].split, decisions[("o/r", 3)].reason) == (
+        "test",
+        "opened and first committed after 2026-12-10",
+    )
 
 
 def test_case_split_needs_the_pr_side_the_case_gate_and_a_clean_memorization_check():
@@ -169,6 +184,10 @@ def test_address_report_keeps_push_back_apart():
     assert (report.overall.cases, report.overall.solved_rate, report.overall.correct_rate) == (2, 0.5, 1.0)
     assert report.by_criterion["C1"].mean_rsr == 0.75 and report.by_criterion["C1"].correct_rate == 0.5
     assert report.push_back.cases == 1 and report.push_back.passed == 1.0
+
+    grades["q"] = ar.AddressGrade(solved=False, judge_error="bad answer")
+    with_error = reports.address_report([case("a"), case("b"), case("q"), case("p", push_back=True)], grades)
+    assert (with_error.overall.cases, with_error.judge_errors) == (2, 1), "a judge error is counted apart"
 
 
 def test_online_report_counts_screened_linked_comments_in_used_rounds():

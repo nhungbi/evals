@@ -14,8 +14,11 @@ hands the PR to a fallback, normally ``change2task.build_change2task_case``.
 """
 
 import hashlib
+import hmac
 import logging
+import os
 import re
+import secrets
 import shlex
 import subprocess
 import tempfile
@@ -79,6 +82,14 @@ TEST_CONFIG_FILES = frozenset(
 pytest 9 reads ``.pytest.ini``, ``pytest.toml`` and ``.pytest.toml`` before ``pyproject.toml``, and both
 pilot repos keep their pytest options and hatch test script in ``pyproject.toml``, so all of them are kept.
 A fix that needs a ``pyproject.toml`` change (a new dependency) therefore fails ``check_case``."""
+
+STARTUP_FILES = frozenset({"sitecustomize.py", "usercustomize.py"})
+"""Files Python runs at startup from any directory on ``sys.path``, which the editable install puts the
+source tree on; like ``.pth`` files, they could load a pytest plugin that reports failing tests as passed."""
+
+CASE_ID_KEY_ENV = "PR_DATASETS_CASE_KEY"
+CASE_ID_KEY_FILE = Path.home() / ".config" / "pr-datasets" / "case-id.key"
+"""Where the case-ID key is kept when ``PR_DATASETS_CASE_KEY`` isn't set; made on first use."""
 
 RERUNS = 3
 GRADING_DIR = Path.home() / ".cache" / "pr-datasets" / "grading"
@@ -167,7 +178,25 @@ class FixGrade(BaseModel):
 
 
 def case_id(repo: str, pr: int) -> str:
-    return "task_" + hashlib.sha256(f"{repo}#{pr}".encode()).hexdigest()[:12]
+    return "task_" + keyed_hash(f"{repo}#{pr}")
+
+
+def keyed_hash(text: str) -> str:
+    """12 hex characters of an HMAC under the grader's key: the agent knows the repo, so an unkeyed hash of
+    ``repo#pr`` would give the PR number back after trying a few thousand numbers."""
+    return hmac.new(case_id_key(), text.encode(), hashlib.sha256).hexdigest()[:12]
+
+
+def case_id_key() -> bytes:
+    """The key from ``PR_DATASETS_CASE_KEY``, else from ``CASE_ID_KEY_FILE`` (made, readable by its owner only,
+    on first use). It stays with the grader; the same key gives the same IDs on every run."""
+    if value := os.environ.get(CASE_ID_KEY_ENV):
+        return value.encode()
+    if not CASE_ID_KEY_FILE.exists():
+        CASE_ID_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CASE_ID_KEY_FILE.touch(mode=0o600)
+        CASE_ID_KEY_FILE.write_text(secrets.token_hex(32))
+    return CASE_ID_KEY_FILE.read_text().strip().encode()
 
 
 def is_test_path(path: str) -> bool:
@@ -414,7 +443,9 @@ def judge_fix_case(case: FixCase, judges: Judges) -> FixCase:
 def grade_fix(case: FixCase, agent_patch: str, runtime: ContainerRuntime, timeout: float = 3600) -> FixGrade:
     """Grade a patch made in the agent image; ``passed`` is the test-set score, ``score`` the training one.
 
-    The agent's edits to test paths and test config are dropped. ``score`` is the share of
+    The agent's edits to test paths, test config and startup hooks (``sitecustomize.py``,
+    ``usercustomize.py``, ``.pth`` files) are dropped. Source code the tests import can still change how
+    pytest reports; only a mutant check (plan.md Phase 3) would catch that. ``score`` is the share of
     fail-to-pass tests now passing times the share of pass-to-pass tests still passing (Repo2RLEnv).
     """
     patches: list[Patch] = [("test.patch", ())]
@@ -460,8 +491,13 @@ def _task_dir(path: Path, files: dict[str, str]) -> Path:
 
 
 def _protected_paths(patch: str) -> list[str]:
-    """Paths in ``patch`` that the agent may not change: test paths and test config files."""
-    return [p for p in patch_paths(patch) if is_test_path(p) or p.rsplit("/", 1)[-1] in TEST_CONFIG_FILES]
+    """Paths in ``patch`` that the agent may not change: test paths, test config files and startup hooks."""
+    protected = []
+    for path in patch_paths(patch):
+        name = path.rsplit("/", 1)[-1]
+        if is_test_path(path) or name in TEST_CONFIG_FILES or name in STARTUP_FILES or name.endswith(".pth"):
+            protected.append(path)
+    return protected
 
 
 def _exists_after(clone: Path, sha: str, path: str) -> bool:

@@ -1,9 +1,11 @@
 import json
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from strands.types.exceptions import StructuredOutputException
 
 from strands_evals._async import run_async
 from strands_evals.experimental.pr_datasets import review_cases as rv
@@ -132,8 +134,12 @@ def test_exclude_producers_drops_issues_only_their_excluded_producers_raised():
 
 
 def _raises(**raised):
-    """``R1=["G1"]`` says G1 raises R1; ``R2=None`` says nothing raises R2."""
-    return {f"{issue}|{g}": True for issue, comments in raised.items() for g in comments or []}
+    """``R1=["G1"]`` says G1 raises R1 (the first issue); ``R2=None`` says nothing raises R2."""
+    return {
+        rv.match_key(int(issue[1:]) - 1, int(g[1:]) - 1): True
+        for issue, comments in raised.items()
+        for g in comments or []
+    }
 
 
 def test_match_issues_takes_two_of_three_orders():
@@ -150,8 +156,8 @@ def test_match_issues_takes_two_of_three_orders():
     assert result.raised == ["R1"] and result.matches == {"R1": [0]}
     orders = [state.index("'R1'") < state.index("'R2'") for state, _ in model.calls]
     assert orders[:2] == [True, False], "the second run reverses the issue order"
-    assert model.calls[0][1] == ["R1|G1", "R1|G2", "R2|G1", "R2|G2"], "one question per issue and comment"
-    assert model.calls[1][1] == ["R2|G2", "R2|G1", "R1|G2", "R1|G1"], "questions follow the run's order"
+    assert model.calls[0][1] == ["issue0_G1", "issue0_G2", "issue1_G1", "issue1_G2"], "one per issue and comment"
+    assert model.calls[1][1] == ["issue1_G2", "issue1_G1", "issue0_G2", "issue0_G1"], "questions follow the run's order"
 
 
 def test_score_case_follows_finecr_worked_example():
@@ -545,3 +551,78 @@ def test_grown_reference_ids_stay_unique_across_growths():
         ("llm:m:1", "general"),
         ("llm:m:2", "general"),
     ]
+
+
+# --- Decision-model calls ---------------------------------------------------------------------
+
+
+def test_match_questions_use_safe_keys_and_small_asks():
+    """Claude rejects tool-schema property names outside [a-zA-Z0-9_.-]; the Decisions API takes 8 questions."""
+    issues = [_issue("R1 (naming)|x", ["a"]), _issue("", ["b"])]
+    generated = [rv.GeneratedComment(body=f"g{i}") for i in range(10)]
+    model = Decider(*[{rv.match_key(0, 3): True}] * 9)
+
+    result = run_async(lambda: rv.match_issues(model, issues, generated))
+
+    keys = [key for _, asked in model.calls for key in asked]
+    assert all(re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", key) for key in keys)
+    assert max(len(asked) for _, asked in model.calls) <= rv.MAX_QUESTIONS_PER_ASK
+    assert len(model.calls) == 9, "20 questions in groups of 8, three orders"
+    assert result.raised == ["R1 (naming)|x"] and result.matches == {"R1 (naming)|x": [3]}
+
+
+class Flaky(Decider):
+    """Raises ``StructuredOutputException`` for the first ``failures`` asks."""
+
+    def __init__(self, failures, *replies):
+        super().__init__(*replies)
+        self.failures = failures
+
+    async def _ask(self, state, questions, **kwargs):
+        if self.failures:
+            self.failures -= 1
+            self.calls.append((state, list(questions)))
+            raise StructuredOutputException("bad answer")
+        return await super()._ask(state, questions, **kwargs)
+
+
+def test_ask_all_asks_a_malformed_group_once_more_then_raises():
+    question = {"q": {"question": "?", "choices": "boolean", "uncertainty": False}}
+    once = Flaky(1, {"q": True})
+    assert run_async(lambda: rv.ask_all(once, "s", question)) == {"q": True} and len(once.calls) == 2
+    with pytest.raises(StructuredOutputException):
+        run_async(lambda: rv.ask_all(Flaky(2), "s", question))
+
+
+def test_an_investigator_without_an_answer_doesnt_lose_the_grade(tmp_path):
+    class GaveUp:
+        async def __call__(self, system, prompt, output, tools):
+            raise rv.NoAnswerError("stopped without an answer: limit_turns")
+
+    case = _case([_ref("c1")], issues=[_issue("R1", ["c1"])])
+    generated = [rv.GeneratedComment(body="g1"), rv.GeneratedComment(body="g2")]
+    judge = rv.CommentJudge(investigator=GaveUp(), decider=Decider())
+
+    grade = run_async(
+        lambda: rv.grade_review(Decider(*[_raises(R1=["G1"])] * 3), case, generated, tree=tmp_path, judge=judge)
+    )
+
+    assert grade.score.overall.recall == 1.0 and grade.verdicts == {}
+    assert grade.judge_errors == {1: "stopped without an answer: limit_turns"}
+    assert grade.score.overall.judged_precision == 0.5, "a comment with no verdict isn't accepted"
+
+
+def test_agent_call_reports_an_agent_that_stopped_without_an_answer(monkeypatch):
+    class StoppedAgent:
+        def __init__(self, **kwargs):
+            pass
+
+        async def invoke_async(self, prompt, **kwargs):
+            return type("Result", (), {"structured_output": None, "stop_reason": "limit_turns"})()
+
+    monkeypatch.setattr(rv, "Agent", StoppedAgent)
+    monkeypatch.setattr(rv, "BedrockModel", lambda **kwargs: None)
+    call = rv.agent_call("model-id")
+
+    with pytest.raises(rv.NoAnswerError, match="limit_turns"):
+        run_async(lambda: call("system", "prompt", rv.Trust, []))

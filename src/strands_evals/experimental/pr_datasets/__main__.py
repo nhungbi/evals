@@ -3,6 +3,8 @@
 import argparse
 import json
 import logging
+import shutil
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
@@ -218,13 +220,21 @@ def _env_check(args: argparse.Namespace) -> int:
     if not records:
         sys.stderr.write(f"no records for {args.repo} in {args.store}; run `mine` first\n")
         return 1
-    runtime = ContainerRuntime(args.runtime)
+    runtime = _runtime(args.runtime)
+    if runtime is None:
+        return 1
     ran = 0
     for record in records:
-        check = check_environment(record, args.work / "clones", args.work / "contexts", runtime)
+        try:
+            check = check_environment(record, args.work / "clones", args.work / "contexts", runtime)
+        except (subprocess.CalledProcessError, FileNotFoundError) as error:  # a git error or no pyproject.toml
+            sys.stdout.write(f"PR {record.number}: skipped, {error}\n")
+            continue
         ran += check.tests_ran
+        note = f" ({check.error})" if check.error else ""
         sys.stdout.write(
-            f"PR {check.pr} at {check.start_sha[:12]}: grading exit {check.base_exit}, agent exit {check.agent_exit}\n"
+            f"PR {check.pr} at {check.start_sha[:12]}: grading exit {check.base_exit},"
+            f" agent exit {check.agent_exit}{note}\n"
         )
     sys.stdout.write(f"tests ran in both images for {ran} of {len(records)} PRs\n")
     return 0 if ran == len(records) else 1
@@ -242,7 +252,9 @@ def _fix_cases(args: argparse.Namespace) -> int:
     if not records:
         sys.stderr.write(f"no records with a linked issue for {args.repo} in {args.store}; run `mine` first\n")
         return 1
-    runtime = ContainerRuntime(args.runtime)
+    runtime = _runtime(args.runtime)
+    if runtime is None:
+        return 1
     clones, contexts = args.work / "clones", args.work / "contexts"
     fallback: Fallback | None = None
     if args.change2task:
@@ -256,9 +268,14 @@ def _fix_cases(args: argparse.Namespace) -> int:
 
     judges = {model_id: llm_judge(model_id) for model_id in args.judge_model}
     args.out.mkdir(parents=True, exist_ok=True)
-    built = checked = eligible = modern_cases = 0
+    built = checked = eligible = modern_cases = failed = 0
     for record in records:
-        case = build_fix_case(record, clones, contexts, runtime, generate=generate, fallback=fallback)
+        try:
+            case = build_fix_case(record, clones, contexts, runtime, generate=generate, fallback=fallback)
+        except (subprocess.CalledProcessError, FileNotFoundError) as error:  # one PR's git error ends only that PR
+            logging.warning("repo=<%s>, pr=<%d> | skipped: %s", record.repo, record.number, error)
+            failed += 1
+            continue
         if case is None:
             continue
         built += 1
@@ -271,7 +288,7 @@ def _fix_cases(args: argparse.Namespace) -> int:
         eligible += case.test_set_eligible
         (args.out / f"{case.case_id}.json").write_text(case.model_dump_json(indent=2))
     sys.stdout.write(
-        f"{len(records)} PRs: {built} became cases ({modern_cases} through Change2Task),"
+        f"{len(records)} PRs: {built} became cases ({modern_cases} through Change2Task, {failed} failed with an error),"
         f" {checked} passed the reference and empty-patch check"
         f" and were saved in {args.out}; {eligible} are eligible for the held-out test set"
         f"{'' if args.judge_model else ' (none without --judge-model)'}\n"
@@ -331,7 +348,9 @@ def _address_cases(args: argparse.Namespace) -> int:
     records = {(r.repo, r.number): r for r in load_records(args.store)}
     call = agent_call(args.model) if args.model else None
     judge = llm_judge(args.model) if args.model else None
-    runtime = ContainerRuntime(args.runtime) if args.runtime else None
+    runtime = None
+    if args.runtime and (runtime := _runtime(args.runtime)) is None:
+        return 1
     args.out.mkdir(parents=True, exist_ok=True)
     counts: Counter[str] = Counter()
     for path in sorted(args.labels.glob("*.json")):
@@ -425,7 +444,18 @@ def _judge_check(args: argparse.Namespace) -> int:
         )
     )
     sys.stdout.write(f"{check.model_dump_json(indent=2)}\n")
+    if check.examples and check.errors == check.examples:
+        sys.stderr.write("every judge call failed (check Bedrock credentials and the model ID); no result\n")
+        return 1
     return 0
+
+
+def _runtime(executable: str) -> ContainerRuntime | None:
+    """A container runtime, or None after saying so on stderr when ``executable`` isn't installed."""
+    if shutil.which(executable) is None:
+        sys.stderr.write(f"{executable} not found; install it or pass --runtime with docker or finch\n")
+        return None
+    return ContainerRuntime(executable)
 
 
 def _review_summary(results: list[ReviewLabels], out: Path, labeled: bool) -> str:

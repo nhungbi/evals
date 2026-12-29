@@ -100,10 +100,27 @@ Judges = dict[str, DecisionModel]
 
 
 async def judge_case_async(statement: str, source_patch: str, test_patch: str, judges: Judges) -> list[JudgeVerdict]:
-    """One verdict per judge, asked in parallel. The judges must not include the model under test."""
+    """One verdict per judge, asked in parallel. The judges must not include the model under test.
+
+    A judge whose call fails (a malformed answer, throttling) gives a failing verdict with the error as its
+    reason, so one bad call doesn't lose a case that already passed its container checks.
+    """
     state = judge_state(statement, source_patch, test_patch)
-    results = await asyncio.gather(*(judge.ask(state, QUESTIONS) for judge in judges.values()))
-    return [_verdict(name, result) for name, result in zip(judges, results, strict=True)]
+    results = await asyncio.gather(*(judge.ask(state, QUESTIONS) for judge in judges.values()), return_exceptions=True)
+    verdicts = []
+    for name, result in zip(judges, results, strict=True):
+        if isinstance(result, BaseException):
+            if not isinstance(result, Exception):  # e.g. KeyboardInterrupt or cancellation: don't swallow it
+                raise result
+            logger.warning("judge=<%s> | judge call failed: %s", name, result)
+            verdicts.append(
+                JudgeVerdict(
+                    model_id=name, issue_clarity=None, test_scope=None, uncertain_reasons={"error": str(result)}
+                )
+            )
+        else:
+            verdicts.append(_verdict(name, result))
+    return verdicts
 
 
 def judge_case(statement: str, source_patch: str, test_patch: str, judges: Judges) -> list[JudgeVerdict]:

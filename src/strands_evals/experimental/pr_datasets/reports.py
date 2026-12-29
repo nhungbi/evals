@@ -96,13 +96,18 @@ class CriterionRSR(BaseModel):
 
 
 class AddressReport(BaseModel):
+    """``judge_errors``: graded cases left out of every rate because the judge's answer stayed malformed."""
+
     overall: AddressSummary
     by_criterion: dict[str, CriterionRSR] = Field(default_factory=dict)
     push_back: Rate | None = None
+    judge_errors: int = 0
 
 
 def address_report(cases: Sequence[AddressCase], grades: Mapping[str, AddressGrade]) -> AddressReport:
     graded = [(c, grades[c.case_id]) for c in cases if c.case_id in grades]
+    judge_errors = sum(g.judge_error is not None for _, g in graded)
+    graded = [(c, g) for c, g in graded if g.judge_error is None]
     normal = [(g, g.resolution) for c, g in graded if not c.push_back and g.resolution is not None]
     pushed = [g for c, g in graded if c.push_back]
     n = len(normal)
@@ -123,7 +128,7 @@ def address_report(cases: Sequence[AddressCase], grades: Mapping[str, AddressGra
         for k, v in sorted(per.items())
     }
     push_back = Rate(cases=len(pushed), passed=sum(g.solved for g in pushed) / len(pushed)) if pushed else None
-    return AddressReport(overall=overall, by_criterion=by_criterion, push_back=push_back)
+    return AddressReport(overall=overall, by_criterion=by_criterion, push_back=push_back, judge_errors=judge_errors)
 
 
 class ActedOn(BaseModel):

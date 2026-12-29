@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 from strands.decisions import DecisionMetadata, DecisionModel, DecisionResult, Uncertain
+from strands.types.exceptions import StructuredOutputException
 
 from strands_evals.experimental.pr_datasets.judges import (
     JudgeVerdict,
@@ -35,24 +36,27 @@ def _git(repo: Path, *args: str) -> str:
 def test_changed_interfaces_finds_new_and_resigned_definitions(tmp_path):
     repo = tmp_path / "r"
     _git(tmp_path, "init", "-q", str(repo))
-    (repo / "m.py").write_text("def keep(a):\n    pass\n\ndef change(a):\n    pass\n")
+    (repo / "m.py").write_text(
+        "def keep(a):\n    pass\n\ndef change(a):\n    pass\n\ndef connect(host, timeout=5) -> int:\n    pass\n"
+    )
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "a")
     start = _git(repo, "rev-parse", "HEAD")
     (repo / "m.py").write_text(
         "def keep(a):\n    return 1\n\n"
         "def change(a, b=2) -> int:\n    pass\n\n"
-        "class New:\n    def _help(self):\n        pass\n"
+        "def connect(host, timeout=30) -> int | None:\n    pass\n\n"
+        "class New:\n    def _help(self, *, x: int = 1):\n        pass\n"
     )
     _git(repo, "commit", "-q", "-am", "b")
 
     found = changed_interfaces(repo, start, "HEAD", ["m.py", "README.md"])
 
     assert [(i.kind, i.qualname, i.signature) for i in found] == [
-        ("Function", "change", "change(a, b=2) -> int"),
+        ("Function", "change", "change(a, b)"),
         ("Class", "New", "class New"),
-        ("Method", "New._help", "_help(self)"),
-    ]
+        ("Method", "New._help", "_help(self, *, x: int=1)"),
+    ], "a changed definition shows parameter names only; one with only a new default or return type isn't listed"
 
 
 def _iface(qualname, path="src/strands/agent.py"):
@@ -128,6 +132,10 @@ def test_find_lookups():
         ("curl https://pypi.org/project/strands-agents/#files", ("package", "pypi.org/project/strands-agents")),
         ("UV_EXCLUDE_NEWER=2027-01-01 uv sync", ("package", "UV_EXCLUDE_NEWER=")),
         ("curl https://gist.github.com/x/abc", ("web", "github.com")),
+        (
+            "curl -L https://patch-diff.githubusercontent.com/raw/o/r/pull/1.diff",
+            ("web", "githubusercontent.com"),
+        ),
         ("git -C x fetch origin", ("future_commit", "git -C x fetch")),
         ("pip install strands-agents-tools", None),
         ("pip install -e .", None),
@@ -179,6 +187,21 @@ def test_judge_case_asks_every_decision_model_and_reads_uncertain_as_a_fail():
     assert "<problem_statement>\nBug\n</problem_statement>" in state and "<hidden_tests>\n+test" in state
     assert set(questions) == {"issue_clarity", "test_scope"}
     assert questions["issue_clarity"]["choices"] == ["0", "1", "2", "3"]
+
+
+class FailingDecisionModel(DecisionModel):
+    async def _ask(self, state, questions, **kwargs):
+        raise StructuredOutputException("model declined")
+
+
+def test_a_failed_judge_call_gives_a_failing_verdict_instead_of_raising():
+    sure = FakeDecisionModel({"issue_clarity": "0", "test_scope": "0"})
+
+    verdicts = judge_case("Bug", "+fix", "+test", {"judge-a": sure, "judge-b": FailingDecisionModel()})
+
+    assert [(v.model_id, v.passed) for v in verdicts] == [("judge-a", True), ("judge-b", False)]
+    assert verdicts[1].uncertain_reasons == {"error": "model declined"}
+    assert not passes(verdicts, unanimous=True)
 
 
 def test_passes_unanimous_or_majority():

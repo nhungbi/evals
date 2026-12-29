@@ -1,3 +1,4 @@
+import hashlib
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -384,3 +385,28 @@ def test_split_diff_keeps_renames_and_odd_paths(tmp_path):
 
     assert "deleted file mode" in source and "new file mode" in source
     assert test_paths == ["tests/test b.py"] and "t2" in tests
+
+
+def test_case_ids_are_keyed_so_the_pr_cannot_be_recovered(monkeypatch):
+    first = fc.case_id("strands-agents/harness-sdk", 7309)
+    assert first == fc.case_id("strands-agents/harness-sdk", 7309), "the same key gives the same ID"
+    unkeyed = "task_" + hashlib.sha256(b"strands-agents/harness-sdk#7309").hexdigest()[:12]
+    assert first != unkeyed, "trying PR numbers against an unkeyed hash finds nothing"
+    monkeypatch.setenv(fc.CASE_ID_KEY_ENV, "another-key")
+    assert fc.case_id("strands-agents/harness-sdk", 7309) != first
+
+
+def test_case_id_key_file_is_made_once_and_kept_private(monkeypatch, tmp_path):
+    monkeypatch.delenv(fc.CASE_ID_KEY_ENV)
+    monkeypatch.setattr(fc, "CASE_ID_KEY_FILE", tmp_path / "k" / "case-id.key")
+    first = fc.case_id("o/r", 1)
+    assert fc.case_id("o/r", 1) == first
+    assert (tmp_path / "k" / "case-id.key").stat().st_mode & 0o077 == 0
+
+
+def test_startup_hooks_are_protected_from_the_agent_patch():
+    names = ("src/sitecustomize.py", "src/usercustomize.py", "src/fake.pth", "src/fakepass.py", "src/a.py")
+    patch = "".join(
+        f"diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1 @@\n+x\n" for p in names
+    )
+    assert fc._protected_paths(patch) == ["src/fake.pth", "src/sitecustomize.py", "src/usercustomize.py"]

@@ -422,7 +422,7 @@ def test_hints_come_from_the_modern_tree(tmp_path):
         (tree / "src").mkdir(parents=True)
         (tree / "src" / "a.py").write_text(f"class Greeter:\n    def greet({sig}):\n        pass\n")
     (found,) = c2t.tree_interfaces(before, after, ["src/a.py"])
-    assert (found.qualname, found.signature) == ("Greeter.greet", "greet(name, loud=False)")
+    assert (found.qualname, found.signature) == ("Greeter.greet", "greet(name, loud)"), "names only, no default"
 
 
 def test_leftover_terms_skip_names_the_repo_had_before_the_pr(moved_clone):

@@ -1,6 +1,8 @@
 """Train/test split and the memorization check (plan Phase 9).
 
-PRs merged after the evaluated model's training cutoff and not written by Strandly go to the test set;
+PRs first made public after the evaluated model's training cutoff and not written by Strandly go to the
+test set: a PR's diff is public from the moment it is opened (or from its first commit, when that is
+older and was pushed first), so merging after the cutoff isn't enough;
 related PRs (``tagger``: same closing issue, or one names the other and they share a file) stay on one
 side. The memorization check is a smaller, fixed version of OpenAI's SWE-bench Verified probing; plan.md
 Phase 9 describes both.
@@ -15,7 +17,7 @@ from pydantic import BaseModel, Field
 from strands.decisions import DecisionModel, Question
 
 from .records import AuthorType, PullRequestRecord
-from .review_cases import StructuredCall
+from .review_cases import StructuredCall, ask_all
 
 Split = Literal["train", "test"]
 Severity = Literal["none", "weak", "strong"]
@@ -61,7 +63,7 @@ def assign_splits(records: Iterable[PullRequestRecord], cutoff: datetime) -> dic
             repo=record.repo,
             pr=record.number,
             split="train" if reasons else "test",
-            reason="; ".join(reasons) if reasons else f"merged after {cutoff.date().isoformat()}",
+            reason="; ".join(reasons) if reasons else f"opened and first committed after {cutoff.date().isoformat()}",
             group=group,
         )
     return decisions
@@ -78,10 +80,15 @@ def case_split(
 
 
 def _own_reason(record: PullRequestRecord, cutoff: datetime) -> str | None:
+    day = cutoff.date().isoformat()
     if record.author.type == AuthorType.STRANDLY:
         return "written by Strandly"
     if record.merged_at <= cutoff:
-        return f"merged on or before {cutoff.date().isoformat()}"
+        return f"merged on or before {day}"
+    if record.created_at <= cutoff:
+        return f"opened on or before {day}"
+    if any(c.committed_at <= cutoff for c in record.commits):
+        return f"has a commit from on or before {day}"
     return None
 
 
@@ -182,7 +189,7 @@ async def check_memorization(
     for name, prompt in probes(repo, pr, title, statement, ask):
         answer = (await target(PROBE_SYSTEM, prompt, _Answer, [])).answer
         state = f"{RATE_CONTEXT}<probe>\n{prompt}\n</probe>\n\n<answer>\n{answer}\n</answer>\n\n<gold>\n{gold}\n</gold>"
-        severity = (await judge.ask(state, {"severity": RATE_QUESTION})).answers["severity"]
+        severity = (await ask_all(judge, state, {"severity": RATE_QUESTION}))["severity"]
         rated.append(Probe(name=name, prompt=prompt, answer=answer, severity=cast(Severity, severity)))
     order: Sequence[Severity] = ("none", "weak", "strong")
     severity = max((p.severity for p in rated), key=order.index)

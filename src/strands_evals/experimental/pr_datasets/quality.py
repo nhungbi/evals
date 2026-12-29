@@ -59,9 +59,11 @@ class Interface(BaseModel):
 def changed_interfaces(
     clone: Path, start_sha: str, end_sha: str, paths: list[str], new_only: bool = False
 ) -> list[Interface]:
-    """Definitions in ``paths`` that are new at ``end_sha`` or have a different signature than at ``start_sha``.
+    """Definitions in ``paths`` that are new at ``end_sha``, or whose parameters or bases changed since ``start_sha``.
 
-    With ``new_only``, only definitions that don't exist at ``start_sha``.
+    A new definition keeps its full signature. A changed one gets only its parameter names: a new default
+    value or return type would give the fix away (SWE-rebench V2 A.3.7 counts only changed arguments). With
+    ``new_only``, only definitions that don't exist at ``start_sha``.
     """
     return _changed(lambda p: _show(clone, start_sha, p), lambda p: _show(clone, end_sha, p), paths, new_only)
 
@@ -84,10 +86,11 @@ def _changed(
             continue
         before = _definitions(read_before(path))
         after = _definitions(read_after(path))
-        for qualname, (kind, signature) in after.items():
-            if qualname in before and (new_only or before[qualname][1] == signature):
-                continue
-            found.append(Interface(kind=kind, qualname=qualname, path=path, signature=signature))
+        for qualname, (kind, signature, shape) in after.items():
+            if qualname not in before:
+                found.append(Interface(kind=kind, qualname=qualname, path=path, signature=signature))
+            elif not new_only and before[qualname][2] != shape:
+                found.append(Interface(kind=kind, qualname=qualname, path=path, signature=shape))
     return found
 
 
@@ -190,28 +193,50 @@ def interface_hint(interfaces: list[Interface]) -> str | None:
     return "\n\n".join(blocks)
 
 
-def _definitions(source: str | None) -> dict[str, tuple[str, str]]:
-    """Map module-level and class-level definitions to (kind, signature)."""
+def _definitions(source: str | None) -> dict[str, tuple[str, str, str]]:
+    """Map module-level and class-level definitions to (kind, signature, shape).
+
+    The shape is the signature without defaults, annotations or return type: what a changed definition
+    is compared and hinted by.
+    """
     if source is None:
         return {}
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return {}
-    found: dict[str, tuple[str, str]] = {}
+    found: dict[str, tuple[str, str, str]] = {}
 
     def visit(nodes: list[ast.stmt], prefix: str, in_class: bool) -> None:
         for node in nodes:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 kind = "Method" if in_class else "Function"
-                found[prefix + node.name] = (kind, f"{node.name}({ast.unparse(node.args)})" + _returns(node))
+                signature = f"{node.name}({ast.unparse(node.args)})" + _returns(node)
+                found[prefix + node.name] = (kind, signature, f"{node.name}({_parameter_names(node.args)})")
             elif isinstance(node, ast.ClassDef):
                 bases = ", ".join(ast.unparse(b) for b in node.bases)
-                found[prefix + node.name] = ("Class", f"class {node.name}({bases})" if bases else f"class {node.name}")
+                signature = f"class {node.name}({bases})" if bases else f"class {node.name}"
+                found[prefix + node.name] = ("Class", signature, signature)
                 visit(node.body, f"{prefix}{node.name}.", in_class=True)
 
     visit(tree.body, "", in_class=False)
     return found
+
+
+def _parameter_names(args: ast.arguments) -> str:
+    """``a, b, /, c, *rest, d, **kw``: names and markers only."""
+    names = [a.arg for a in args.posonlyargs]
+    if args.posonlyargs:
+        names.append("/")
+    names += [a.arg for a in args.args]
+    if args.vararg:
+        names.append(f"*{args.vararg.arg}")
+    elif args.kwonlyargs:
+        names.append("*")
+    names += [a.arg for a in args.kwonlyargs]
+    if args.kwarg:
+        names.append(f"**{args.kwarg.arg}")
+    return ", ".join(names)
 
 
 def _returns(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:

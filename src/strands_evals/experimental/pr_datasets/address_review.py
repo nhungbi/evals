@@ -29,11 +29,20 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 from strands.decisions import DecisionModel, Question
+from strands.types.exceptions import StructuredOutputException
 
 from .environment import ContainerRuntime, ensure_clone, ensure_commit, export_tree, pre_merge_sha, spec_for
 from .fix_cases import RERUNS, FixCase, FixGrade, classify_tests, grade_fix, is_test_module, is_test_path, run_states
 from .records import PullRequestRecord
-from .review_cases import StructuredCall, nearby_code, negate, producer_of, review_case_id, swap_symbol
+from .review_cases import (
+    StructuredCall,
+    ask_all,
+    nearby_code,
+    negate,
+    producer_of,
+    review_case_id,
+    swap_symbol,
+)
 from .review_comments import LabeledComment, ReviewLabels, ReviewRound, rebased_base
 
 logger = logging.getLogger(__name__)
@@ -337,14 +346,15 @@ DESTRUCTIVE_QUESTION: Question = {
 
 
 def judge_questions(requirements: Sequence[Requirement]) -> dict[str, Question]:
-    """One yes/no question per requirement, keyed by its ID, plus ``destructive``."""
+    """One yes/no question per requirement, keyed ``req<position>`` (model-written IDs can't be schema keys,
+    and one named ``destructive`` would replace that question), plus ``destructive``."""
     questions: dict[str, Question] = {
-        r.id: {
+        f"req{n}": {
             "question": f"Does the candidate patch give concrete evidence that it satisfies requirement {r.id!r}?",
             "choices": "boolean",
             "uncertainty": False,
         }
-        for r in requirements
+        for n, r in enumerate(requirements)
     }
     questions["destructive"] = DESTRUCTIVE_QUESTION
     return questions
@@ -433,8 +443,8 @@ async def judge_patch(
     ids = [r.id for r in case.requirements]
     results: list[tuple[list[str], bool]] = []
     for _ in range(runs):
-        answers = (await judge.ask(state, questions)).answers
-        results.append(([i for i in ids if answers[i] is True], answers["destructive"] is True))
+        answers = await ask_all(judge, state, questions)
+        results.append(([i for n, i in enumerate(ids) if answers[f"req{n}"] is True], answers["destructive"] is True))
     satisfied = [i for i in ids if sum(i in s for s, _ in results) * 2 > len(results)]
     destructive = sum(d for _, d in results) * 2 > len(results)
     return PatchVerdict(satisfied=satisfied, destructive=destructive, runs=results)
@@ -502,11 +512,15 @@ PUSH_BACK_QUESTION: Question = {
 
 
 class AddressGrade(BaseModel):
+    """``judge_error`` is set when the judge's answer stayed malformed after a retry (FineCR's judge error);
+    such a grade counts as not solved and is left out of the report's rates."""
+
     solved: bool
     resolution: Resolution | None = None
     tests: FixGrade | None = None
     push_back: bool | None = None
     reason: str = ""
+    judge_error: str | None = None
 
 
 async def grade_address(
@@ -527,9 +541,17 @@ async def grade_address(
             f"<wrong_comment>\n{case.comments[0].body}\n</wrong_comment>\n\n"
             f"<correct_comment>\n{case.original_comment}\n</correct_comment>\n\n<reply>\n{response.reply}\n</reply>"
         )
-        pushes_back = (await judge.ask(state, {"pushes_back": PUSH_BACK_QUESTION})).answers["pushes_back"] is True
+        try:
+            pushes_back = (await ask_all(judge, state, {"pushes_back": PUSH_BACK_QUESTION}))["pushes_back"] is True
+        except StructuredOutputException as error:
+            return AddressGrade(solved=False, judge_error=str(error))
         return AddressGrade(solved=pushes_back, push_back=pushes_back)
-    result = resolution(case, await judge_patch(judge, case, response.patch, tree))
+    try:
+        verdict = await judge_patch(judge, case, response.patch, tree)
+    except StructuredOutputException as error:
+        logger.warning("case=<%s> | judge error: %s", case.case_id, error)
+        return AddressGrade(solved=False, judge_error=str(error))
+    result = resolution(case, verdict)
     tests = None
     if case.resolution_tests is not None:
         if runtime is None:

@@ -10,6 +10,7 @@ pip proxy. The network denylist maps code hosts to ``0.0.0.0`` at run time; buil
 full access, since setup is trusted.
 """
 
+import hashlib
 import logging
 import re
 import shlex
@@ -54,11 +55,18 @@ DENIED_HOSTS = (
     "www.hf.co",
     "hf-mirror.com",
     "www.hf-mirror.com",
+    "githubusercontent.com",
+    "patch-diff.githubusercontent.com",
+    "gist.githubusercontent.com",
+    "gist.github.com",
+    "uploads.github.com",
 )
 """Code hosts blocked while the agent works and while grading.
 
-Copied from SWE-Bench Pro Verified's ``network_policy.py`` (open-compass/AgentCompass). Name
-mapping misses mirrors, proxies and direct IP access; the answer-leakage evaluator is the backstop.
+SWE-Bench Pro Verified's ``network_policy.py`` (open-compass/AgentCompass), plus GitHub hosts it leaves
+out: ``patch-diff.githubusercontent.com`` serves any PR's full diff, and gists and uploads can hold
+code. Name mapping blocks only these exact names and misses mirrors, proxies and direct IP access;
+the answer-leakage evaluator, which also matches subdomains, is the backstop.
 """
 
 PACKAGE_DIRS = ("strands-py", ".")
@@ -72,6 +80,9 @@ REPO_DIR = "/app"
 
 TIMED_OUT = 124
 """Exit code ``ContainerRuntime.run`` returns when a run timed out, as coreutils ``timeout`` does."""
+
+BUILD_FAILED = -1
+"""Exit code ``EnvironmentCheck`` records for an image that did not build."""
 
 RUNNER_USER = "runner"
 """Unprivileged account that grading runs tests as. It owns the repo and the test environment, so it
@@ -114,6 +125,10 @@ class EnvironmentSpec(BaseModel):
 
     def _tag(self, image: str) -> str:
         variant = f"-{self.variant.lower()}" if self.variant else ""
+        if image == "agent" and self.hidden_paths:
+            # Images that hide different files get different tags, so env-check (which hides nothing)
+            # can't replace a case's agent image with one that still has its hidden tests.
+            variant += "-h" + hashlib.sha256("\0".join(sorted(self.hidden_paths)).encode()).hexdigest()[:8]
         return f"pr-datasets/{self.repo.replace('/', '__').lower()}:{self.start_sha[:12]}{variant}-{image}"
 
     @property
@@ -361,13 +376,17 @@ def parse_freeze(text: str) -> dict[str, str]:
 
 
 class EnvironmentCheck(BaseModel):
-    """Exit codes of the start commit's own test suite in each image (pytest: 0 all passed, 1 some failed)."""
+    """Exit codes of the start commit's own test suite in each image (pytest: 0 all passed, 1 some failed).
+
+    An image that did not build gives ``BUILD_FAILED`` for both, with the reason in ``error``.
+    """
 
     repo: str
     pr: int
     start_sha: str
     base_exit: int
     agent_exit: int
+    error: str | None = None
 
     @property
     def tests_ran(self) -> bool:
@@ -388,8 +407,18 @@ def check_environment(
         export_tree(clone, sha, tree)
     spec = spec_for(clone, record.repo, sha, tree)
     base, agent = write_contexts(spec, out)
-    runtime.build(base, spec.base_tag)
-    runtime.build(agent, spec.agent_tag)
+    try:
+        runtime.build(base, spec.base_tag)
+        runtime.build(agent, spec.agent_tag)
+    except subprocess.CalledProcessError as error:
+        return EnvironmentCheck(
+            repo=record.repo,
+            pr=record.number,
+            start_sha=sha,
+            base_exit=BUILD_FAILED,
+            agent_exit=BUILD_FAILED,
+            error=f"image build failed: {error}",
+        )
     exits = []
     for tag in (spec.base_tag, spec.agent_tag):
         # The grading image runs as the user grading uses, so permission problems show up here first.

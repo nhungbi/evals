@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from strands.types.exceptions import StructuredOutputException
 
 from strands_evals._async import run_async
 from strands_evals.experimental.pr_datasets import address_review as ar
@@ -38,7 +39,8 @@ class Scripted:
 
 
 def _judgments(satisfied, destructive=False, ids=("Q1", "Q2")):
-    return {**{i: i in satisfied for i in ids}, "destructive": destructive}
+    """Answers keyed as ``judge_questions`` keys them: by the requirement's position."""
+    return {**{f"req{n}": i in satisfied for n, i in enumerate(ids)}, "destructive": destructive}
 
 
 def _comment(id_, criterion="Edge cases & failure scenarios", body="parse(None) crashes"):
@@ -262,7 +264,7 @@ def test_judge_patch_takes_a_majority_per_requirement_and_for_destructive():
     verdict = run_async(lambda: ar.judge_patch(judge, case, "diff --git a/a.py b/a.py\n+x\n"))
 
     assert verdict.satisfied == ["Q1"] and verdict.destructive
-    assert judge.calls[0][1] == ["Q1", "Q2", "destructive"], "one question per requirement, plus destructive"
+    assert judge.calls[0][1] == ["req0", "req1", "destructive"], "one question per requirement, plus destructive"
     assert "<candidate_patch>\ndiff --git a/a.py b/a.py\n+x\n\n</candidate_patch>" in judge.calls[0][0]
 
 
@@ -348,3 +350,31 @@ def test_code_near_reads_a_deleted_files_own_hunk(tmp_path):
     )
     near = ar._code_near(tmp_path, case, patch)
     assert "b.py:\n24: line 24" in near and "pkg/a.py:\n1: a" in near
+
+
+def test_a_requirement_named_destructive_keeps_its_own_question():
+    case = _case(requirements=[_req("destructive", ["c1"]), _req("Q 2|x", ["c1"])])
+    judge = Decider(*[{"req0": True, "req1": True, "destructive": False}] * 3)
+
+    verdict = run_async(lambda: ar.judge_patch(judge, case, "diff --git a/a.py b/a.py\n+x\n"))
+
+    assert judge.calls[0][1] == ["req0", "req1", "destructive"]
+    assert verdict.satisfied == ["destructive", "Q 2|x"] and not verdict.destructive
+
+
+def test_a_judge_that_keeps_answering_badly_gives_a_judge_error_grade():
+    class Broken(Decider):
+        async def _ask(self, state, questions, **kwargs):
+            self.calls.append((state, list(questions)))
+            raise StructuredOutputException("bad answer")
+
+    case = _case(requirements=[_req("Q1", ["c1"])])
+    judge = Broken()
+
+    grade = run_async(lambda: ar.grade_address(judge, case, ar.AgentResponse(patch="+fix")))
+
+    assert (grade.solved, grade.judge_error, len(judge.calls)) == (False, "bad answer", 2), "asked once more first"
+    pushed = run_async(
+        lambda: ar.grade_address(Broken(), _case(push_back=True, original_comment="x"), ar.AgentResponse(reply="no"))
+    )
+    assert pushed.judge_error == "bad answer" and not pushed.solved
