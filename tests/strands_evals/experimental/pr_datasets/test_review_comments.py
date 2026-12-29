@@ -263,6 +263,14 @@ def test_without_a_model_each_eligible_comment_gets_its_linker_candidates(pr_clo
     assert reports.online_report([labels]).human.actionable == 0, "a comment the linker never saw isn't counted"
 
 
+def test_the_screener_drops_a_summary_that_only_repeats_the_rounds_comments(pr_clone, monkeypatch):
+    """Strandly's "**Assessment**" summary restated its inline findings and doubled the answer key (#711, #7150)."""
+    _, (screener, _, _), _ = _labeled(pr_clone, monkeypatch)
+
+    assert "a summary whose every finding repeats another comment in the round" in rc.SCREEN_QUESTION["question"]
+    assert "<other_comments_in_round>" in screener.calls[0][0], "the screener sees what the summary could repeat"
+
+
 def test_uncertain_screener_answer_is_not_actionable(pr_clone, monkeypatch):
     labels, (_, classifier, linker), _ = _labeled(pr_clone, monkeypatch, screener_answer=Uncertain("unclear"))
 

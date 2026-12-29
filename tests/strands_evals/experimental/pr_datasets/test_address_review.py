@@ -333,10 +333,11 @@ def test_a_misspelled_name_makes_no_push_back_case():
     assert ar.push_back_cases(on_head) == [], "only a negation copy makes the request wrong"
 
 
-def test_a_requirement_may_not_cover_comments_of_two_criteria():
+def test_a_requirement_may_cover_comments_of_two_criteria_and_takes_the_first():
     comments = [_comment("a", criterion="Naming clarity"), _comment("b", criterion="Ask for appropriate tests")]
-    merged = [ar._RequirementOut(id="Q1", text="x", comment_ids=["a", "b"])]
-    assert ar.checklist_errors(merged, comments) == ["Q1 covers comments with different criteria"]
+    merged = ar._RequirementOut(id="Q1", text="x", comment_ids=["b", "a"])
+    assert ar.checklist_errors([merged], comments) == []
+    assert ar._requirement(merged, comments).criterion == "Naming clarity"
 
 
 def test_code_near_reads_a_deleted_files_own_hunk(tmp_path):

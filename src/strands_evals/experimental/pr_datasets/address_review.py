@@ -365,7 +365,6 @@ def judge_questions(requirements: Sequence[Requirement]) -> dict[str, Question]:
 
 def checklist_errors(requirements: Sequence[_RequirementOut], comments: Sequence[CommentToAddress]) -> list[str]:
     known = {c.id for c in comments}
-    criteria = {c.id: c.criterion for c in comments}
     errors = []
     ids = [r.id for r in requirements]
     if len(set(ids)) != len(ids):
@@ -377,8 +376,6 @@ def checklist_errors(requirements: Sequence[_RequirementOut], comments: Sequence
             errors.append(f"{r.id} names no comment")
         if unknown := [c for c in r.comment_ids if c not in known]:
             errors.append(f"{r.id} names unknown comments {unknown}")
-        if len({criteria[c] for c in r.comment_ids if c in criteria}) > 1:
-            errors.append(f"{r.id} covers comments with different criteria")
     covered = {c for r in requirements for c in r.comment_ids}
     if missing := [c.id for c in comments if c.id not in covered]:
         errors.append(f"comments not covered by any requirement: {missing}")

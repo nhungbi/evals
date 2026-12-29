@@ -515,7 +515,8 @@ SCREEN_QUESTION: Question = {
         "suggestions and GitHub suggestion blocks count. Read the whole comment: if any part of it "
         "requests a change, answer true, even if it starts with approval. Answer false if it only "
         "approves the change, thanks the developer, reports a status, progress, quota or limit, is a "
-        'summary with no concrete finding, says "looks good" or "no issues found", or discusses a '
+        "summary with no concrete finding, is a summary whose every finding repeats another comment in the "
+        'round, says "looks good" or "no issues found", or discusses a '
         "topic without implying any change. Also answer false for a follow-up that only confirms a "
         "fix, acknowledges a clarification, or says a parent comment was wrong, too broad, "
         "pre-existing, already addressed or out of scope, unless it raises a new distinct issue."

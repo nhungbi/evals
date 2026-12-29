@@ -91,11 +91,19 @@ def test_issue_errors_enforce_finecr_stage_1_rules():
     )
     assert errors == [
         "issue IDs repeat",
-        "R1 merges comments with different criteria",
         "R1 has no text",
         "R1 names unknown comments ['zz']",
         "comments not covered by any issue: ['c3']",
     ]
+
+
+def test_one_concern_labeled_with_several_criteria_is_one_issue():
+    """harness-sdk #7150 round 5: three comments on one removed try/except got three different criteria."""
+    reference = [_ref("c1"), _ref("c2", criterion="Error handling & logging"), _ref("c3", criterion="Design focus")]
+    merged = rv._IssueOut(id="R1", text="restore the try/except", comment_ids=["c3", "c2", "c1"])
+
+    assert rv.issue_errors([merged], reference) == []
+    assert rv._issue(merged, reference).criterion == "Edge cases & failure scenarios", "the earliest comment's"
 
 
 def test_derive_issues_retries_with_the_violations_then_inherits_criteria():
