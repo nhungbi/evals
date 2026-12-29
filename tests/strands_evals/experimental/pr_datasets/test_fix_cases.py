@@ -341,6 +341,20 @@ def test_build_fix_case_generates_a_statement_without_an_issue_and_drops_leaks(p
     assert leaked is None
 
 
+def test_prepare_fix_case_needs_no_container_and_the_build_records_how_far_it_got(pr_clone, tmp_path, monkeypatch):
+    monkeypatch.setattr(fc, "ensure_clone", lambda repo, clones: pr_clone)
+    record = _record(merge_sha=_git(pr_clone, "rev-parse", "HEAD"))
+
+    inputs = fc.prepare_fix_case(record, tmp_path / "c", tmp_path / "w")
+
+    assert (inputs.skipped, inputs.tests_run, inputs.statement_source) == (None, False, "issue")
+    assert inputs.environment is not None and inputs.environment.start_sha == _git(pr_clone, "rev-parse", "HEAD^1")
+    assert "src/a.py" in inputs.source_patch and inputs.test_files == ["tests/test_a.py"]
+    same = _junit(old="passed", new="passed")
+    assert fc.build_fix_case(record, tmp_path / "c", tmp_path / "w", FakeRuntime([same] * 4), inputs=inputs) is None
+    assert inputs.tests_run and inputs.skipped == "no test fails before the fix and passes after it"
+
+
 def test_build_fix_case_skips_without_issue_or_merge_commit(tmp_path):
     runtime = FakeRuntime([])
 

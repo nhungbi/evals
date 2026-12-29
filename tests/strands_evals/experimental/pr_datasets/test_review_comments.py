@@ -243,6 +243,26 @@ def test_label_record_screens_classifies_links_and_checks_strandly(pr_clone, mon
     assert online.strandly_compliance.comments == 1 and online.strandly_compliance.mean_fix_lines == 2
 
 
+def test_without_a_model_each_eligible_comment_gets_its_linker_candidates(pr_clone, monkeypatch):
+    clone, c1, c_b, c2, merge = pr_clone
+    monkeypatch.setattr(rc, "ensure_clone", lambda repo, clones: clone)
+    record = _record(
+        [_commit(c1, 0), _commit(c_b, 30), _commit(c2, 60)],
+        inline=[_inline("h1", REVIEWER, "parse(None) crashes", c1, 10), _inline("own", AUTHOR, "done", c1, 20)],
+        files=["a.py", "b.py"],
+        merge_sha=merge,
+    )
+
+    labels = rc.label_record(record, clone.parent / "clones", None, modern_ref="main")
+
+    comments = {c.feedback.id: c for c in labels.rounds[0].comments}
+    assert comments["h1"].link == rc.Link(candidates=[c2]), "candidates by rule, no linker answer yet"
+    assert comments["own"].link is None, "a comment the eligibility rule drops gets none"
+    unlinked = comments["h1"].model_copy(update={"actionable": True, "dropped": "fits no criterion"})
+    labels.rounds[0].comments = [unlinked]
+    assert reports.online_report([labels]).human.actionable == 0, "a comment the linker never saw isn't counted"
+
+
 def test_uncertain_screener_answer_is_not_actionable(pr_clone, monkeypatch):
     labels, (_, classifier, linker), _ = _labeled(pr_clone, monkeypatch, screener_answer=Uncertain("unclear"))
 

@@ -32,6 +32,7 @@ from .fix_cases import (
     build_fix_case,
     check_case,
     judge_fix_case,
+    prepare_fix_case,
     problem_statement,
 )
 from .github import GitHubClient
@@ -108,6 +109,12 @@ def main(argv: list[str] | None = None) -> int:
         "--modern-ref",
         default="origin/HEAD",
         help="git ref to freeze as the Change2Task modern base, resolved once per run (default: the default branch)",
+    )
+    fix.add_argument(
+        "--inputs-only",
+        action="store_true",
+        help="stop before the container: save each PR's start commit, environment, patches, statement and tags "
+        "in OUT/inputs (needs no container runtime)",
     )
     review = commands.add_parser(
         "review-labels",
@@ -282,12 +289,12 @@ def _fix_cases(args: argparse.Namespace) -> int:
     if not records:
         sys.stderr.write(f"no records with a linked issue for {args.repo} in {args.store}; run `mine` first\n")
         return 1
-    runtime = _runtime(args.runtime)
-    if runtime is None:
+    runtime: ContainerRuntime | None = None
+    if not args.inputs_only and (runtime := _runtime(args.runtime)) is None:
         return 1
     clones, contexts = args.work / "clones", args.work / "contexts"
     fallback: Fallback | None = None
-    if args.change2task:
+    if args.change2task and runtime is not None:
         modern = modern_base(ensure_clone(records[0].repo, clones), args.modern_ref)
         sys.stdout.write(f"Change2Task modern base: {modern[:12]} ({args.modern_ref})\n")
 
@@ -297,16 +304,25 @@ def _fix_cases(args: argparse.Namespace) -> int:
             return build_change2task_case(record, statement, source, clones, contexts, runtime, modern_sha=modern)
 
     judges = {model_id: llm_judge(model_id) for model_id in args.judge_model}
-    args.out.mkdir(parents=True, exist_ok=True)
-    built = checked = eligible = modern_cases = failed = 0
+    inputs_dir = args.out / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    built = checked = eligible = modern_cases = failed = ready = 0
     for record in records:
+        inputs, case = None, None
         try:
-            case = build_fix_case(record, clones, contexts, runtime, generate=generate, fallback=fallback)
+            inputs = prepare_fix_case(record, clones, contexts, generate)
+            ready += inputs.skipped is None
+            if runtime is not None:
+                case = build_fix_case(record, clones, contexts, runtime, fallback=fallback, inputs=inputs)
         except (subprocess.CalledProcessError, FileNotFoundError) as error:  # one PR's git error ends only that PR
             logging.warning("repo=<%s>, pr=<%d> | skipped: %s", record.repo, record.number, error)
             failed += 1
-            continue
-        if case is None:
+            if inputs is not None:
+                inputs.skipped = f"failed with an error: {error}"
+        if inputs is not None:
+            name = f"{record.repo.replace('/', '__')}-pr-{record.number}.json"
+            (inputs_dir / name).write_text(inputs.model_dump_json(indent=2))
+        if case is None or runtime is None:
             continue
         built += 1
         modern_cases += case.construction != "pre-merge"
@@ -317,6 +333,12 @@ def _fix_cases(args: argparse.Namespace) -> int:
             judge_fix_case(case, judges)
         eligible += case.test_set_eligible
         (args.out / f"{case.case_id}.json").write_text(case.model_dump_json(indent=2))
+    if runtime is None:
+        sys.stdout.write(
+            f"{len(records)} PRs: {ready} reach the container step, {len(records) - ready - failed} stop before it,"
+            f" {failed} failed with an error; each PR's inputs are in {inputs_dir}\n"
+        )
+        return 0
     sys.stdout.write(
         f"{len(records)} PRs: {built} became cases ({modern_cases} through Change2Task, {failed} failed with an error),"
         f" {checked} passed the reference and empty-patch check"

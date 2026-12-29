@@ -7,6 +7,7 @@ from strands_evals.experimental.pr_datasets import __main__ as cli
 from strands_evals.experimental.pr_datasets import review_cases as rv
 from strands_evals.experimental.pr_datasets import save_records
 from strands_evals.experimental.pr_datasets.address_review import AddressCase, CommentToAddress
+from strands_evals.experimental.pr_datasets.fix_cases import FixInputs
 from strands_evals.experimental.pr_datasets.records import Author, LinkedIssue, PullRequestRecord
 from strands_evals.experimental.pr_datasets.review_comments import ReviewLabels
 
@@ -88,6 +89,22 @@ def test_fix_cases_goes_on_after_one_prs_error(tmp_path, monkeypatch, capsys):
 
     assert cli.main([*command, "--work", work, "--out", work]) == 0
     assert "2 PRs: 0 became cases (0 through Change2Task, 1 failed with an error)" in capsys.readouterr().out
+
+
+def test_fix_cases_inputs_only_saves_each_prs_inputs_without_a_container_runtime(tmp_path, monkeypatch, capsys):
+    save_records([_linked(1), _linked(2)], tmp_path / "store")
+
+    def prepare(record, *args):
+        return FixInputs(repo=record.repo, pr=record.number, skipped="no merge commit" if record.number == 2 else None)
+
+    monkeypatch.setattr(cli, "prepare_fix_case", prepare)
+    out = tmp_path / "out"
+    command = ["fix-cases", "--store", str(tmp_path / "store"), "--repo", "strands-agents/evals", "--out", str(out)]
+
+    assert cli.main([*command, "--work", str(tmp_path / "w"), "--inputs-only", "--runtime", "no-such-runtime"]) == 0
+    saved = sorted(p.name for p in (out / "inputs").iterdir())
+    assert saved == ["strands-agents__evals-pr-1.json", "strands-agents__evals-pr-2.json"]
+    assert "2 PRs: 1 reach the container step, 1 stop before it, 0 failed" in capsys.readouterr().out
 
 
 def test_judge_check_fails_when_every_judge_call_failed(tmp_path, monkeypatch, capsys):

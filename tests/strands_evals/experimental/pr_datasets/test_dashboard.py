@@ -3,8 +3,16 @@ import re
 from datetime import datetime, timezone
 
 from strands_evals.experimental.pr_datasets import dashboard, save_records
-from strands_evals.experimental.pr_datasets.records import Author, AuthorType, LinkedIssue, PullRequestRecord
-from strands_evals.experimental.pr_datasets.review_comments import Feedback, LabeledComment, ReviewLabels, ReviewRound
+from strands_evals.experimental.pr_datasets.environment import EnvironmentSpec
+from strands_evals.experimental.pr_datasets.fix_cases import FixInputs
+from strands_evals.experimental.pr_datasets.records import Author, AuthorType, Commit, LinkedIssue, PullRequestRecord
+from strands_evals.experimental.pr_datasets.review_comments import (
+    Feedback,
+    LabeledComment,
+    Link,
+    ReviewLabels,
+    ReviewRound,
+)
 
 NOW = datetime(2026, 12, 12, tzinfo=timezone.utc)
 
@@ -79,13 +87,16 @@ def test_dashboard_shows_each_step_and_escapes_pr_text(tmp_path):
     assert 'class="theme-toggle"' in page
     rows = {r["number"]: r for r in _data(page)["rows"]}
     steps = {s["name"]: s for s in rows[1]["steps"]}
-    assert steps["Fix pre-check"]["status"] == "done"
+    assert steps["Fix inputs"]["status"] == "done"
     assert steps["Review rounds"]["status"] == "partial" and "1 eligible comment" in steps["Review rounds"]["summary"]
     assert steps["Fix case"]["status"] == "not-run" and steps["Split"]["summary"].startswith("test side")
-    assert "memorization check" in steps["Split"]["details"][-1]
+    assert (
+        steps["Split"]["fields"][-1]["label"] == "memorization check" and steps["Split"]["fields"][-1]["value"] is None
+    )
     assert rows[1]["tags"] == ["B3"] and rows[1]["rounds"][0]["comments"][0]["body"] == "<b>x</b>"
+    assert rows[1]["rounds"][0]["comments"][0]["trail"][-1]["needs"] == "review-labels --model"
     second = {s["name"]: s for s in rows[2]["steps"]}
-    assert second["Fix pre-check"]["status"] == "skipped" and second["Review rounds"]["status"] == "skipped"
+    assert second["Fix inputs"]["status"] == "skipped" and second["Review rounds"]["status"] == "skipped"
     assert second["Split"]["summary"] == "train: written by Strandly"
     models = _data(page)["step_models"]
     assert set(models) <= set(steps), "model badges only name real steps"
@@ -96,12 +107,10 @@ def test_dashboard_shows_each_step_and_escapes_pr_text(tmp_path):
 
 def test_dashboard_reads_case_directories_and_screened_rounds(tmp_path):
     from strands_evals.experimental.pr_datasets.address_review import AddressCase, CommentToAddress
-    from strands_evals.experimental.pr_datasets.environment import EnvironmentSpec
     from strands_evals.experimental.pr_datasets.fix_cases import FixCase
     from strands_evals.experimental.pr_datasets.judges import JudgeVerdict
     from strands_evals.experimental.pr_datasets.quality import LeftoverHint
     from strands_evals.experimental.pr_datasets.review_cases import ReviewCase
-    from strands_evals.experimental.pr_datasets.review_comments import Link
 
     hostile = _pr(2).model_copy(update={"url": "javascript:alert(1)"})
     fix = FixCase(
@@ -166,18 +175,21 @@ def test_dashboard_reads_case_directories_and_screened_rounds(tmp_path):
 
     rows = {r["number"]: {s["name"]: s for s in r["steps"]} for r in data["rows"]}
     assert (rows[1]["Fix case"]["status"], rows[1]["Fix case"]["summary"]) == ("done", "test-set eligible")
-    assert "judges: 1 of 1 pass" in rows[1]["Fix case"]["details"]
+    first = {f["label"]: f["value"] for f in rows[1]["Fix case"]["fields"]}
+    assert first["quality judges"] == ["judge: issue clarity 0, test scope 0"]
+    assert first["fail-to-pass"] == ["1 test", "t::f"] and first["held-out test set"] == "eligible"
     second = rows[2]["Fix case"]
     assert (second["status"], second["summary"]) == ("partial", "training only")
-    assert (
-        "Change2Task fidelity 0.9" in second["details"] and "1 leftover hints, first in README.md" in second["details"]
-    )
+    fields = {f["label"]: f["value"] for f in second["fields"]}
+    assert fields["start"] == "patch-reversal at ssssssssssss · Change2Task fidelity 0.9"
+    assert fields["leftover hints"] == ["README.md:3 parse"] and fields["held-out test set"] == "a leftover hint"
     assert (rows[1]["Review rounds"]["status"], rows[1]["Review rounds"]["summary"]) == (
         "done",
         "1 acted-on of 1 screened",
     )
-    assert rows[1]["Review cases"]["summary"] == "1 cases" and rows[2]["Review cases"]["status"] == "skipped"
-    assert rows[1]["Address-review cases"]["summary"] == "1 cases + 1 push-back"
+    assert rows[1]["Review cases"]["summary"] == "1 case" and rows[2]["Review cases"]["status"] == "skipped"
+    assert rows[1]["Review cases"]["fields"][0]["value"][-1] == "issues: not derived yet (review-cases --model)"
+    assert rows[1]["Address-review cases"]["summary"] == "1 case + 1 push-back"
     assert rows[2]["Review rounds"]["summary"] == "no review round"
     page = dashboard._page(data)
     assert 'r.url.startsWith("https://github.com/")' in page, "only GitHub URLs become links (not javascript:)"
@@ -202,3 +214,40 @@ def test_rounds_with_nothing_to_label_are_stopped_not_partial():
     assert dashboard._rounds(labels(own), True)["summary"] == "no eligible comment"
     after_screening = dashboard._rounds(labels(screened), True)
     assert (after_screening["status"], after_screening["summary"]) == ("skipped", "0 acted-on of 1 screened")
+
+
+def test_each_step_shows_what_it_extracted_or_what_it_needs(tmp_path):
+    record = _pr(1)
+    fix_sha = "c2" * 20
+    record.commits = [Commit(sha=fix_sha, committed_at=NOW, message="fix: handle None\n\nbody", author_login="dev")]
+    patch = "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1,2 @@\n-x\n+y\n+z\n"
+    spec = EnvironmentSpec(repo=record.repo, start_sha="s" * 40, start_date=NOW, version="1.2.0")
+    inputs = FixInputs(
+        repo=record.repo, pr=1, problem_statement="Bug", statement_source="issue", environment=spec,
+        source_patch=patch, test_files=["tests/test_a.py"], tags=["B3"],
+    )  # fmt: skip
+    (tmp_path / "fix" / "inputs").mkdir(parents=True)
+    (tmp_path / "fix" / "inputs" / "pr-1.json").write_text(inputs.model_dump_json())
+    feedback = Feedback(
+        id="c", kind="inline", author=Author(login="rev"), body="b", created_at=NOW, anchor_sha="h", path="src/a.py"
+    )
+    pending = LabeledComment(feedback=feedback, link=Link(candidates=[fix_sha]))
+    round_ = ReviewRound(index=0, head_sha="h" * 40, commits=["h"], later_commits=[fix_sha], comments=[pending])
+    labels = ReviewLabels(repo=record.repo, pr=1, title="t", author=Author(login="dev"), merged_at=NOW, rounds=[round_])
+    (tmp_path / "labels").mkdir()
+    (tmp_path / "labels" / "pr-1.json").write_text(labels.model_dump_json())
+
+    (row,) = dashboard.dashboard_data([record], tmp_path / "labels", tmp_path / "fix")["rows"]
+
+    steps = {s["name"]: s for s in row["steps"]}
+    fields = {f["label"]: f["value"] for f in steps["Fix inputs"]["fields"]}
+    assert fields["start commit"] == "ssssssssssss, dependencies pinned to 2026-12-12 00:00"
+    assert fields["source patch (the answer)"] == ["1 file, +2 −1", "src/a.py +2 −1"]
+    assert fields["quality tags"] == "B3" and steps["Fix inputs"]["summary"] == "ready for the container"
+    assert steps["Fix case"]["status"] == "not-run", "inputs only: the container step hasn't run"
+    assert steps["Fix case"]["fields"][0]["needs"] == "Docker or Finch (fix-cases)"
+    trail = {f["label"]: f for f in row["rounds"][0]["comments"][0]["trail"]}
+    assert trail["linker candidates"]["value"] == ["c2c2c2c2 fix: handle None"]
+    assert trail["screener, labeler, linker"]["needs"] == "review-labels --model"
+    rounds = {f["label"]: f["value"] for f in steps["Review rounds"]["fields"]}
+    assert rounds["with a later commit to link"] == "1 of 1"

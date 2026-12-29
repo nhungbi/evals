@@ -193,15 +193,21 @@ class Feedback(BaseModel):
 
 
 class Link(BaseModel):
-    status: LinkStatus
+    """The linker's candidates for one comment, chosen by rule, and its answer.
+
+    Attributes:
+        status: The linker's answer; None until it is asked (``review-labels`` without ``--model``).
+        candidates_cut: True when more than ``MAX_CANDIDATES`` commits qualified and the newest were left out.
+    """
+
+    status: LinkStatus | None = None
     commits: list[str] = Field(default_factory=list)
     candidates: list[str] = Field(default_factory=list)
     candidates_cut: bool = False
-    """True when more than ``MAX_CANDIDATES`` commits qualified and the newest were left out."""
 
     @property
     def acted_on(self) -> bool:
-        return self.status != "not resolved" and bool(self.commits)
+        return self.status in ("resolved", "partially resolved") and bool(self.commits)
 
 
 class Compliance(BaseModel):
@@ -761,7 +767,8 @@ async def label_record_async(
 ) -> ReviewLabels:
     """Rounds, then screen, classify and link every eligible comment in rounds that aren't skipped.
 
-    With no ``labelers``, stops after the rounds and the eligibility rule.
+    With no ``labelers``, stops after the rounds, the eligibility rule and the linker's candidates
+    (each eligible comment's ``link``, with no status).
     """
     clone = ensure_clone(record.repo, clones)
     merge = record.merge_commit_sha or record.head_sha
@@ -769,11 +776,17 @@ async def label_record_async(
     rounds = extract_rounds(record, _head_times(record, clone))
     measure_rounds(rounds, clone, pre_merge_sha(clone, merge))
     modern = _git(clone, "rev-parse", f"{modern_ref}^{{commit}}").strip() if modern_ref else None
+    eligible = [(r, c) for r in rounds if r.skipped is None for c in r.comments if c.dropped is None]
+    committed = {c.sha: c.committed_at for c in record.commits}
+    for round_, comment in eligible:
+        candidates, cut = link_candidates(comment.feedback, round_, clone, committed)
+        comment.link = Link(candidates=candidates, candidates_cut=cut)
 
     limit = asyncio.Semaphore(MAX_CONCURRENT_CALLS)
 
     async def one(round_: ReviewRound, comment: LabeledComment, labelers: Labelers) -> None:
         """Tried ``LABEL_ATTEMPTS`` times; a comment that keeps failing is dropped, as FineCR does, not the PR."""
+        pending = comment.link
         async with limit:
             for attempt in range(1, LABEL_ATTEMPTS + 1):
                 try:
@@ -783,13 +796,12 @@ async def label_record_async(
                     logger.warning(
                         "comment=<%s>, attempt=<%d> | labeling failed: %s", comment.feedback.id, attempt, error
                     )
-                    comment.actionable = comment.criterion = comment.category = comment.defect = comment.link = None
+                    comment.actionable = comment.criterion = comment.category = comment.defect = None
+                    comment.link = pending
             comment.dropped = "labeling failed"
 
     if labelers is not None:
-        await asyncio.gather(
-            *(one(r, c, labelers) for r in rounds if r.skipped is None for c in r.comments if c.dropped is None)
-        )
+        await asyncio.gather(*(one(r, c, labelers) for r, c in eligible))
     return ReviewLabels(
         repo=record.repo,
         pr=record.number,
@@ -810,7 +822,12 @@ async def label_comment(
     merge: str,
     modern: str | None,
 ) -> None:
-    """Screen, classify, link and (for Strandly) check one comment, in place; stops at the first drop."""
+    """Screen, classify, link and (for Strandly) check one comment, in place; stops at the first drop.
+
+    ``comment.link`` holds the linker's candidates, which ``label_record_async`` sets first.
+    """
+    pending = comment.link
+    assert pending is not None, "label_record_async sets each eligible comment's candidates first"
     state = comment_state(record, round_, comment.feedback)
     comment.actionable = await screen(labelers.screener, state)
     if not comment.actionable:
@@ -821,10 +838,9 @@ async def label_comment(
         comment.dropped = "fits no criterion"
         return
     comment.category = CRITERIA[comment.criterion][0]
-    committed = {c.sha: c.committed_at for c in record.commits}
-    candidates, cut = link_candidates(comment.feedback, round_, clone, committed)
+    candidates = pending.candidates
     comment.link = await link(labelers.linker, link_state(record, round_, comment, candidates, clone), candidates)
-    comment.link.candidates_cut = cut
+    comment.link.candidates_cut = pending.candidates_cut
     if not comment.link.acted_on:
         comment.dropped = "not acted on"
         return

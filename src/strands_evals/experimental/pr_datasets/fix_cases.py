@@ -152,14 +152,20 @@ class FixCase(BaseModel):
 
         Leaving out ``port`` cases is Kiro's rule: their statement links to the other SDK's change.
         """
-        return (
-            self.statement_source == "issue"
-            and passes(self.judge_verdicts, unanimous=True)
-            and B2_PRIVATE not in self.tags
-            and PORT not in self.tags
-            and LEFTOVER_HINT not in self.tags
-            and self.pr_author_type != AuthorType.STRANDLY
-        )
+        return not self.test_set_blockers
+
+    @property
+    def test_set_blockers(self) -> list[str]:
+        """Why the case is training only; empty when it is eligible for the held-out test set."""
+        blocked = {
+            "generated statement": self.statement_source != "issue",
+            "not every judge passed": not passes(self.judge_verdicts, unanimous=True),
+            "tests use private names": B2_PRIVATE in self.tags,
+            "a port": PORT in self.tags,
+            "a leftover hint": LEFTOVER_HINT in self.tags,
+            "written by Strandly": self.pr_author_type == AuthorType.STRANDLY,
+        }
+        return [reason for reason, applies in blocked.items() if applies]
 
     def agent_view(self) -> dict[str, str]:
         """The metadata allowlist: everything else (repo, PR number, SHAs, patches, tests) stays with the grader."""
@@ -367,6 +373,82 @@ Fallback = Callable[[PullRequestRecord, str, Literal["issue", "generated"]], "Fi
 PR, its problem statement and where the statement came from."""
 
 
+class FixInputs(BaseModel):
+    """What ``build_fix_case`` takes from a PR before it needs a container, and how far the build got.
+
+    Attributes:
+        skipped: Why the PR gives no case, at whichever step it stopped.
+        interfaces: Functions, methods and classes the source patch adds or changes (``changed_interfaces``).
+        tests_run: True once the build reached the container; ``fix-cases --inputs-only`` stops before it.
+    """
+
+    repo: str
+    pr: int
+    skipped: str | None = None
+    problem_statement: str = ""
+    statement_source: Literal["issue", "generated"] | None = None
+    environment: EnvironmentSpec | None = None
+    source_patch: str = ""
+    test_patch: str = ""
+    test_files: list[str] = Field(default_factory=list)
+    interfaces: list[Interface] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    hinted_interfaces: list[Interface] = Field(default_factory=list)
+    tests_run: bool = False
+
+
+def prepare_fix_case(
+    record: PullRequestRecord, clones: Path, work: Path, generate: StatementGenerator | None = None
+) -> FixInputs:
+    """The start commit, environment, patches, test modules, statement and tags: everything before the container.
+
+    A PR with no linked issue gets a generated statement when ``generate`` is given, and stops if that statement
+    leaks the fix.
+    """
+    inputs = FixInputs(repo=record.repo, pr=record.number)
+
+    def stop(reason: str) -> FixInputs:
+        inputs.skipped = reason
+        return inputs
+
+    statement = problem_statement(record)
+    if statement is None and generate is None:
+        return stop("no linked issue in the same repo")
+    merge = record.merge_commit_sha
+    if merge is None:
+        return stop("no merge commit")
+    clone = ensure_clone(record.repo, clones)
+    ensure_commit(clone, merge)
+    start = pr_start_sha(clone, record)
+    if start is None:
+        return stop("the merge commit's diff misses files the PR changed (a rebase merge)")
+    tree = _work_dir(work, record) / "base" / "repo"
+    if not tree.exists():
+        export_tree(clone, start, tree)
+    spec = inputs.environment = spec_for(clone, record.repo, start, tree)
+    source_patch, test_patch, changed_tests = split_diff(clone, start, merge, spec.package_dir)
+    inputs.source_patch, inputs.test_patch = source_patch, test_patch
+    if not source_patch or not test_patch:
+        # Changes outside the package (harness-sdk's shared/model-info.json, copied in at env create) are out of scope.
+        outside = spec.package_dir != "." and any(not p.startswith(f"{spec.package_dir}/") for p in record.files)
+        note = f" in {spec.package_dir}/ (it also changes files outside it)" if outside else ""
+        return stop(f"needs both a source change and a test change{note}")
+    inputs.test_files = [p for p in changed_tests if is_test_module(p) and _exists_after(clone, merge, p)]
+    if not inputs.test_files:
+        return stop("test patch touches no test module")
+    inputs.interfaces = changed_interfaces(clone, start, merge, patch_paths(source_patch))
+    if statement is not None:
+        inputs.problem_statement, inputs.statement_source = statement, "issue"
+    else:
+        assert generate is not None
+        inputs.problem_statement, inputs.statement_source = generate(record, source_patch), "generated"
+        if leaks := find_leaks(inputs.problem_statement, source_patch, inputs.interfaces):
+            return stop(f"generated statement leaks the fix: {[leak.text for leak in leaks]}")
+    inputs.tags, inputs.hinted_interfaces = tag_case(inputs.problem_statement, test_patch, inputs.interfaces)
+    spec.hidden_paths = [p for p in changed_tests if (tree / p).exists()]
+    return inputs
+
+
 def build_fix_case(
     record: PullRequestRecord,
     clones: Path,
@@ -375,80 +457,60 @@ def build_fix_case(
     reruns: int = RERUNS,
     generate: StatementGenerator | None = None,
     fallback: Fallback | None = None,
+    inputs: FixInputs | None = None,
 ) -> FixCase | None:
     """Build and validate one case, or None with a logged reason when the PR doesn't qualify.
 
-    A PR with no linked issue gets a generated statement when ``generate`` is given; such a case
-    is dropped if the statement leaks the fix, and is never eligible for the test set. When the
-    images don't build or the tests don't run, the PR goes to ``fallback`` if one is given.
+    ``inputs`` is ``prepare_fix_case``'s result when the caller already has it (made here otherwise); it is
+    updated with how far the build got. A case with a generated statement is never eligible for the test set.
+    When the images don't build or the tests don't run, the PR goes to ``fallback`` if one is given.
     """
-    statement = problem_statement(record)
-    if statement is None and generate is None:
-        return _skip(record, "no linked issue in the same repo")
-    if record.merge_commit_sha is None:
-        return _skip(record, "no merge commit")
-    clone = ensure_clone(record.repo, clones)
-    ensure_commit(clone, record.merge_commit_sha)
-    start = pr_start_sha(clone, record)
-    if start is None:
-        return _skip(record, "the merge commit's diff misses files the PR changed (a rebase merge)")
-    out = work / record.repo.replace("/", "__") / f"pr-{record.number}"
-    tree = out / "base" / "repo"
-    if not tree.exists():
-        export_tree(clone, start, tree)
-    spec = spec_for(clone, record.repo, start, tree)
-    source_patch, test_patch, changed_tests = split_diff(clone, start, record.merge_commit_sha, spec.package_dir)
-    if not source_patch or not test_patch:
-        # Changes outside the package (harness-sdk's shared/model-info.json, copied in at env create) are out of scope.
-        outside = spec.package_dir != "." and any(not p.startswith(f"{spec.package_dir}/") for p in record.files)
-        note = f" in {spec.package_dir}/ (it also changes files outside it)" if outside else ""
-        return _skip(record, f"needs both a source change and a test change{note}")
-    test_files = [p for p in changed_tests if is_test_module(p) and _exists_after(clone, record.merge_commit_sha, p)]
-    if not test_files:
-        return _skip(record, "test patch touches no test module")
-    interfaces = changed_interfaces(clone, start, record.merge_commit_sha, patch_paths(source_patch))
-    source: Literal["issue", "generated"] = "issue"
-    if statement is None:
-        assert generate is not None
-        statement, source = generate(record, source_patch), "generated"
-        if leaks := find_leaks(statement, source_patch, interfaces):
-            return _skip(record, f"generated statement leaks the fix: {[leak.text for leak in leaks]}")
-    tags, hinted = tag_case(statement, test_patch, interfaces)
-    spec.hidden_paths = [p for p in changed_tests if (tree / p).exists()]
-
-    runs = run_states(runtime, spec, out, test_patch, source_patch, test_files, after_runs=reruns)
+    inputs = inputs or prepare_fix_case(record, clones, work, generate)
+    if inputs.skipped:
+        return _skip(record, inputs.skipped)
+    spec, source = inputs.environment, inputs.statement_source or "issue"
+    assert spec is not None, "prepare_fix_case sets the environment of every PR it doesn't skip"
+    inputs.tests_run = True
+    out = _work_dir(work, record)
+    runs = run_states(runtime, spec, out, inputs.test_patch, inputs.source_patch, inputs.test_files, after_runs=reruns)
     if isinstance(runs, str):
         if fallback is not None:
             logger.info("repo=<%s>, pr=<%d>, reason=<%s> | trying the fallback", record.repo, record.number, runs)
-            return fallback(record, statement, source)
+            return fallback(record, inputs.problem_statement, source)
+        inputs.skipped = runs
         return _skip(record, runs)
     fail_to_pass, pass_to_pass = classify_tests(runs[0][0], runs[1])
     if fallback is not None and not any(o == "passed" for run in runs[1] for o in run.values()):
         # Everything errors even with the fix (dependency drift, a collection error): the start commit is broken.
         logger.info("repo=<%s>, pr=<%d> | no test passes with the fix; trying the fallback", record.repo, record.number)
-        return fallback(record, statement, source)
+        return fallback(record, inputs.problem_statement, source)
     if not fail_to_pass:
-        return _skip(record, "no test fails before the fix and passes after it")
+        inputs.skipped = "no test fails before the fix and passes after it"
+        return _skip(record, inputs.skipped)
 
     return FixCase(
         case_id=case_id(record.repo, record.number),
         repo=record.repo,
         pr=record.number,
-        start_sha=start,
-        problem_statement=statement,
+        start_sha=spec.start_sha,
+        problem_statement=inputs.problem_statement,
         linked_issues=[i.number for i in record.linked_issues],
         environment=spec,
-        source_patch=source_patch,
-        test_patch=test_patch,
-        test_files=test_files,
+        source_patch=inputs.source_patch,
+        test_patch=inputs.test_patch,
+        test_files=inputs.test_files,
         fail_to_pass=fail_to_pass,
         pass_to_pass=pass_to_pass,
         pr_author_type=record.author.type,
         merged_at=record.merged_at.isoformat(),
         statement_source=source,
-        tags=tags,
-        hinted_interfaces=hinted,
+        tags=inputs.tags,
+        hinted_interfaces=inputs.hinted_interfaces,
     )
+
+
+def _work_dir(work: Path, record: PullRequestRecord) -> Path:
+    return work / record.repo.replace("/", "__") / f"pr-{record.number}"
 
 
 def judge_fix_case(case: FixCase, judges: Judges) -> FixCase:

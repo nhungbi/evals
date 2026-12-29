@@ -174,7 +174,7 @@ def online_report(labels: Iterable[ReviewLabels]) -> OnlineReport:
             if round_.skipped:
                 continue
             for c in round_.comments:
-                if not c.actionable or c.link is None:
+                if not c.actionable or c.link is None or c.link.status is None:  # no status: never linked
                     continue
                 if c.compliance is not None:
                     compliance.append(c.compliance)
