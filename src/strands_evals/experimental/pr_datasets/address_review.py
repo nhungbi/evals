@@ -16,9 +16,9 @@
 - **Resolution tests (plan):** when the linked commits change tests, those tests are validated like
   a fix case (fail before the fix, pass after it in every rerun) and run on the agent's patch
   through ``fix_cases.grade_fix``. A case is solved only if RRSJ says correct and those tests pass.
-- **Push-back cases (Kiro's idea, plan):** one comment replaced by a wrong copy (negation or symbol,
-  from ``review_cases``). The agent passes if it changes no code and its reply says why the
-  comment is wrong, which a ``DecisionModel`` decides.
+- **Push-back cases (Kiro's idea, plan):** one comment replaced by its negation copy (from
+  ``review_cases``). The agent passes if it changes no code and its reply says why the comment is
+  wrong, which a ``DecisionModel`` decides.
 """
 
 import logging
@@ -33,7 +33,7 @@ from strands.types.exceptions import StructuredOutputException
 
 from .environment import ContainerRuntime, ensure_clone, ensure_commit, export_tree, pre_merge_sha, spec_for
 from .fix_cases import RERUNS, FixCase, FixGrade, classify_tests, grade_fix, is_test_module, is_test_path, run_states
-from .records import PullRequestRecord
+from .records import AuthorType, PullRequestRecord
 from .review_cases import (
     StructuredCall,
     ask_all,
@@ -41,7 +41,6 @@ from .review_cases import (
     negate,
     producer_of,
     review_case_id,
-    swap_symbol,
     untrusted,
 )
 from .review_comments import LabeledComment, ReviewLabels, ReviewRound, fix_files, rebased_base
@@ -88,7 +87,8 @@ class AddressCase(BaseModel):
         (``rebased_base``), so the patch may not apply at the head.
     developer_test_patch: The test changes of the same commits. RRSJ sees both, so a comment asking
         for a test can be satisfied by the developer's fix.
-    context: Discussion comments posted in the round before its review comments, to resolve references only.
+    context: Discussion comments posted in the round before its review comments, other bots' left out, to
+        resolve references only.
     push_back: The one comment is a wrong copy; the agent should reply instead of changing code.
     original_comment: For a push-back case, the comment before it was made wrong (grader only).
     resolution_tests: A fix case over the linked commits' tests, when they had any that validated.
@@ -168,10 +168,12 @@ def build_address_cases(
             )
             continue
         first = min(c.feedback.created_at for c in kept)
-        context = [
+        context = [  # not other bots' (CI reports, PR pictures): the rare comment citing one restates it
             f"{c.feedback.author.login}: {c.feedback.body}"
             for c in round_.comments
-            if c.feedback.kind == "discussion" and c.feedback.created_at < first
+            if c.feedback.kind == "discussion"
+            and c.feedback.created_at < first
+            and c.feedback.author.type != AuthorType.OTHER_BOT
         ]
         case = AddressCase(
             case_id=address_case_id(review_case_id(record.repo, record.number, round_.index)),
@@ -245,32 +247,29 @@ def resolution_tests(
 
 
 def push_back_cases(case: AddressCase) -> list[AddressCase]:
-    """One case per comment that has a negation or symbol copy: that copy is the only comment.
+    """One case per comment that has a negation copy: that copy is the only comment.
 
-    Location copies are left out: they need a manual check (Phase 7) and point at the wrong code.
+    Only a negation makes the request itself wrong. A symbol copy leaves a sensible request with a misspelled
+    name ("add a test for `DocumentFormat_impl`"), which a helpful agent may fairly carry out, and location
+    copies need a manual check (Phase 7), so neither becomes a push-back case.
     """
     cases = []
-    # Names the code had at the head (context and removed lines), not names the fix added: renaming a name
-    # the reviewer asked for ("rename it to `load_config`") would make another valid request.
-    at_head = "\n".join(line for line in case.developer_patch.splitlines() if not line.startswith("+"))
     for comment in case.comments:
-        for kind, wrong in (("negation", negate(comment.body)), ("symbol", swap_symbol(comment.body, at_head))):
-            if wrong is None:
-                continue
-            cases.append(
-                case.model_copy(
-                    update={
-                        "case_id": f"{case.case_id}_pushback_{comment.id}_{kind}",
-                        "comments": [comment.model_copy(update={"body": wrong})],
-                        "requirements": [],
-                        "resolution_tests": None,
-                        "push_back": True,
-                        "push_back_kind": kind,
-                        "original_comment": comment.body,
-                    }
-                )
+        if (wrong := negate(comment.body)) is None:
+            continue
+        cases.append(
+            case.model_copy(
+                update={
+                    "case_id": f"{case.case_id}_pushback_{comment.id}_negation",
+                    "comments": [comment.model_copy(update={"body": wrong})],
+                    "requirements": [],
+                    "resolution_tests": None,
+                    "push_back": True,
+                    "push_back_kind": "negation",
+                    "original_comment": comment.body,
+                }
             )
-            break
+        )
     return cases
 
 

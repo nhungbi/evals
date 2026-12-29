@@ -171,8 +171,10 @@ class FakeRuntime:
 
 def test_build_address_cases_limits_the_fix_to_the_commented_file(pr, tmp_path):
     record, labels, labeled, (c1, c2, c3) = pr
+    bot = labeled("b0", kind="discussion", link=None, dropped="written by a bot other than Strandly", created=2)
+    bot.feedback.author = Author(login="codecov[bot]", type=AuthorType.OTHER_BOT)
     (case,) = ar.build_address_cases(
-        labels(labeled("i1"), labeled("d0", kind="discussion", link=None, dropped="not acted on", created=1)),
+        labels(labeled("i1"), labeled("d0", kind="discussion", link=None, dropped="not acted on", created=1), bot),
         record,
         tmp_path / "clones",
     )
@@ -181,7 +183,7 @@ def test_build_address_cases_limits_the_fix_to_the_commented_file(pr, tmp_path):
     assert "a.py" in case.developer_patch and "b.py" not in case.developer_patch
     assert "test_none" not in case.developer_patch and case.resolution_tests is None
     assert "test_none" in case.developer_test_patch and "test_none" in case.developer_fix
-    assert case.context == ["rev: about d0"]
+    assert case.context == ["rev: about d0"], "another bot's report isn't context"
     assert set(case.agent_view()) == {"case_id", "title", "description", "comments"}
     assert "criterion" not in case.agent_view()["comments"][0]
 
@@ -324,13 +326,11 @@ def test_grade_push_back_fails_a_code_change_and_judges_the_reply():
     assert "`x` is not checked" in judge.calls[0][0] and "x is checked on line 3" in judge.calls[0][0]
 
 
-def test_push_back_symbol_copies_only_rename_names_the_head_had():
+def test_a_misspelled_name_makes_no_push_back_case():
+    """harness-sdk #7206: "add a test ... the public `DocumentFormat_impl`" is still a request worth doing."""
     patch = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-def helper():\n+def load_config():\n"
-    asks_rename = _case([_comment("c1", body="Please rename this to `load_config`")], developer_patch=patch)
-    assert ar.push_back_cases(asks_rename) == []
-    on_head = _case([_comment("c1", body="`helper` hides errors")], developer_patch=patch)
-    (pushed,) = ar.push_back_cases(on_head)
-    assert pushed.push_back_kind == "symbol" and pushed.comments[0].body == "`helper_impl` hides errors"
+    on_head = _case([_comment("c1", body="Add a test that `helper` keeps every format")], developer_patch=patch)
+    assert ar.push_back_cases(on_head) == [], "only a negation copy makes the request wrong"
 
 
 def test_a_requirement_may_not_cover_comments_of_two_criteria():
