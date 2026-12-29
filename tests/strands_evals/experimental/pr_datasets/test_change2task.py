@@ -508,3 +508,84 @@ def test_grading_runs_a_frozen_image_by_its_id():
     runtime.run = lambda tag, command, **kw: (tags.append(tag), subprocess.CompletedProcess([], 0, "", ""))[1]
     fc.run_tests(runtime, spec, Path("/tmp"), ["tests/test_a.py"], [])
     assert tags == ["sha256:frozen"]
+
+
+def test_a_newer_modern_base_gets_its_own_tree(moved_clone, tmp_path, monkeypatch):
+    clone, merge = moved_clone
+    monkeypatch.setattr(c2t, "ensure_clone", lambda repo, clones: clone)
+    monkeypatch.setattr(c2t, "_check", lambda inputs, candidate, repeats: "rejected")
+    head = _git(clone, "rev-parse", "HEAD")
+
+    for modern in (merge, head):
+        c2t.build_change2task_case(
+            _record(merge), "s", "issue", tmp_path / "c", tmp_path / "w", None, modern_sha=modern
+        )
+
+    out = tmp_path / "w" / "strands-agents__evals" / "pr-5-c2t"
+    assert (out / f"modern-{merge[:12]}" / "src" / "a.py").read_text() == MERGED
+    assert (out / f"modern-{head[:12]}" / "src" / "a.py").read_text() == MODERN, "not the first run's tree"
+
+
+def _pr_clone(tmp_path, files_at_pr):
+    repo = tmp_path / "clone"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / "pyproject.toml").write_text("[project]\nname='x'\n")
+    (repo / "src" / "a.py").write_text(START)
+    (repo / "tests" / "test_a.py").write_text("def test_plain():\n    pass\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "start")
+    _git(repo, "checkout", "-q", "-b", "pr")
+    for path, text in files_at_pr.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "feat")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+    return repo, _git(repo, "rev-parse", "HEAD")
+
+
+def test_docs_are_left_out_of_the_change_to_undo_and_a_manifest_change_is_skipped(tmp_path, monkeypatch):
+    changes = {"src/a.py": MERGED, "docs/guide.md": "loud\n", "tests/test_a.py": TESTS}
+    clone, merge = _pr_clone(tmp_path / "one", changes)
+    monkeypatch.setattr(c2t, "ensure_clone", lambda repo, clones: clone)
+    seen = []
+    monkeypatch.setattr(c2t, "_check", lambda inputs, candidate, repeats: seen.append(candidate) or "rejected")
+
+    c2t.build_change2task_case(_record(merge), "s", "issue", tmp_path / "c", tmp_path / "w", None, modern_sha=merge)
+
+    assert seen and all(candidate.changed_files == ["src/a.py"] for candidate in seen), "the .md change isn't undone"
+
+    clone, merge = _pr_clone(tmp_path / "two", {**changes, "pyproject.toml": "[project]\nname='x'\nversion='2'\n"})
+    seen.clear()
+    assert (
+        c2t.build_change2task_case(
+            _record(merge), "s", "issue", tmp_path / "c", tmp_path / "w2", None, modern_sha=merge
+        )
+        is None
+    )
+    assert seen == [], "a source change that touches pyproject.toml is skipped before any level runs"
+
+
+def test_target_count_compares_test_functions_with_ast(tmp_path):
+    before = (
+        "def test_a():\n    assert 1\n\n\ndef test_b():\n    assert 2\n\n\n"
+        "class TestX:\n    def test_m(self):\n        pass\n\n\nclass TestY:\n    def test_m(self):\n        pass\n"
+    )
+    after = (
+        "def test_a():\n    assert 1\n\n\ndef test_b():\n    assert 3\n\n\ndef helper():\n    pass\n\n\n"
+        "def test_new():\n    pass\n\n\n"
+        "class TestX:\n    def test_m(self):\n        pass  # same body\n\n\nclass TestY:\n    def test_m(self):\n"
+        "        assert False\n"
+    )
+    clone, merge = _pr_clone(tmp_path, {"tests/test_a.py": before})
+    _git(clone, "checkout", "-q", "pr")
+    (clone / "tests" / "test_a.py").write_text(after)
+    _git(clone, "commit", "-q", "-am", "change tests")
+    changed = _git(clone, "rev-parse", "HEAD")
+
+    count = c2t._tests_touched(clone, merge, changed, ["tests/test_a.py"])
+
+    assert count == 3, "test_b changed, test_new is new, TestY.test_m changed; a helper and a comment don't count"

@@ -24,6 +24,8 @@ they start with one of these.
 """
 
 _PR_REFERENCE = re.compile(r"(?<![\w/&])#(\d+)\b|github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b", re.IGNORECASE)
+_MERGE_NOTE = re.compile(r"\bmerg(?:e|es|ed|ing)\b\W+main\b[^#\n]*$", re.IGNORECASE)
+"""A line that so far reads like "merges `main` again after": a PR it then names only landed on main first."""
 
 
 def classify_author(login: str | None, body: str = "") -> AuthorType:
@@ -77,11 +79,7 @@ def _link_related(records: list[PullRequestRecord]) -> None:
 
     by_number = {(r.repo, r.number): r for r in records}
     for record in records:
-        mentioned = {
-            int(short or number)
-            for short, other_repo, number in _PR_REFERENCE.findall(f"{record.title}\n{record.body}")
-            if short or other_repo.lower() == record.repo.lower()
-        } - {record.number}
+        mentioned = _mentions(record) - {record.number}
         for number in mentioned:
             other = by_number.get((record.repo, number))
             if other is not None and set(record.files) & set(other.files):
@@ -90,3 +88,17 @@ def _link_related(records: list[PullRequestRecord]) -> None:
 
     for record in records:
         record.related_prs = sorted(related[(record.repo, record.number)])
+
+
+def _mentions(record: PullRequestRecord) -> set[int]:
+    """Same-repo PRs the title or description names, except in a merge-from-main note ("merges main after #N")."""
+    found = set()
+    for line in f"{record.title}\n{record.body}".splitlines():
+        for match in _PR_REFERENCE.finditer(line):
+            short, other_repo, number = match.groups()
+            if not short and other_repo.lower() != record.repo.lower():
+                continue
+            if _MERGE_NOTE.search(line[: match.start()]):
+                continue
+            found.add(int(short or number))
+    return found

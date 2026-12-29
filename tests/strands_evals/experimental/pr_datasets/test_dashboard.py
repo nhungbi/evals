@@ -88,3 +88,24 @@ def test_dashboard_shows_each_step_and_escapes_pr_text(tmp_path):
     assert set(models) <= set(steps), "model badges only name real steps"
     assert [m["kind"] for m in models["Review rounds"]] == ["DecisionModel"]
     assert [m["kind"] for m in models["Review cases"]] == ["Agent", "DecisionModel"]
+
+
+def test_rounds_with_nothing_to_label_are_stopped_not_partial():
+    comment = Feedback(
+        id="c", kind="inline", author=Author(login="dev"), body="b", created_at=NOW, anchor_sha="h", path="a.py"
+    )
+    round_ = ReviewRound(index=0, head_sha="h" * 40, commits=["h"], later_commits=[])
+
+    def labels(*rounds):
+        return ReviewLabels(repo="o/r", pr=1, title="t", author=Author(login="dev"), merged_at=NOW, rounds=list(rounds))
+
+    skipped = round_.model_copy(update={"skipped": "diff over 1000 lines"})
+    own = round_.model_copy(update={"comments": [LabeledComment(feedback=comment, dropped="written by the PR author")]})
+    screened = round_.model_copy(
+        update={"comments": [LabeledComment(feedback=comment, actionable=False, dropped="not actionable")]}
+    )
+
+    assert dashboard._rounds(labels(skipped), True)["summary"] == "no used round"
+    assert dashboard._rounds(labels(own), True)["summary"] == "no eligible comment"
+    after_screening = dashboard._rounds(labels(screened), True)
+    assert (after_screening["status"], after_screening["summary"]) == ("skipped", "0 acted-on of 1 screened")

@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field
 from strands.decisions import DecisionModel, Question, Uncertain
 
 from ..._async import run_async
-from .environment import ensure_clone, ensure_commit, pre_merge_sha
+from .environment import commit_date, ensure_clone, ensure_commit, pre_merge_sha
 from .records import Author, AuthorType, PullRequestRecord
 
 logger = logging.getLogger(__name__)
@@ -149,9 +149,10 @@ CRITERIA: dict[str, tuple[str, str, str]] = {
 
 NO_CRITERION = "none of these"
 
-_SEVERITY = re.compile(
-    r"^\s*\*\*\s*(Issue \(Important\)|Important|Critical|Issue|Suggestion|Nit|Question)\s*\**", re.IGNORECASE
-)
+_SEVERITY = re.compile(r"^\W*\*\*\s*(\w+)\s*(?:\((\w+)[^)]*\))?[^*\n]*\*\*\s*(?:\((\w+)[^)]*\))?")
+"""Strandly's bold opener: ``**Important**``, ``**Issue (Important)**``, ``**Issue** (Suggestion, API)`` or
+``🟡 **Important: ...**``; a level in parentheses wins over the bold word."""
+SEVERITIES = ("critical", "important", "suggestion", "nit", "question")
 _FIX_REPORT = re.compile(r"\s*(?:Fixed|Checked|Addressed|Done) in\b", re.IGNORECASE)
 _DIFF_FILE = re.compile(r"^diff --git a/(\S+) b/(\S+)$", re.MULTILINE)
 
@@ -275,19 +276,26 @@ class ReviewLabels(BaseModel):
 
 
 def strandly_severity(body: str) -> str | None:
+    """The level Strandly's opener names, ``issue`` for an ``**Issue**`` with no level, or None."""
     match = _SEVERITY.match(body)
-    return match.group(1).lower() if match else None
+    if match is None:
+        return None
+    word, inside, after = (g.lower() if g else None for g in match.groups())
+    for level in (inside, after, word):
+        if level in SEVERITIES:
+            return level
+    return "issue" if word == "issue" else None
 
 
-def feedback_items(record: PullRequestRecord) -> list[Feedback]:
+def feedback_items(record: PullRequestRecord, head_times: dict[str, datetime] | None = None) -> list[Feedback]:
     """Every non-empty review body, inline comment and discussion comment, placed on the commit its author saw.
 
     A review is placed on its reviewed commit and an inline comment on its original commit, even
     when that commit was later force-pushed out of the PR. A discussion comment has no commit, so it
-    goes on the newest head seen before it: a reviewed commit, by the time of its first review, or a
-    PR commit, by its commit time.
+    goes on the newest head seen before it: a PR commit by its commit time, a force-pushed head by
+    ``head_times`` (its commit time, when known), and any head by its first feedback, whichever is
+    earliest. A discussion comment older than every head goes on the earliest one.
     """
-    by_id = {c.id: c for c in record.review_comments}
     items: list[Feedback] = []
     for review in record.reviews:
         if review.body.strip() and review.submitted_at is not None and review.commit_sha:
@@ -306,11 +314,12 @@ def feedback_items(record: PullRequestRecord) -> list[Feedback]:
         anchor = comment.original_commit_sha or comment.commit_sha
         if not comment.body.strip() or anchor is None:
             continue
-        thread: list[str] = []
-        parent = by_id.get(comment.reply_to_id or "")
-        while parent is not None:
-            thread.insert(0, f"{parent.author.login}: {parent.body}")
-            parent = by_id.get(parent.reply_to_id or "")
+        # GitHub points every reply at the thread's first comment, so the thread is everything before it in it.
+        thread = [
+            f"{other.author.login}: {other.body}"
+            for other in sorted(record.review_comments, key=lambda c: c.created_at)
+            if other.thread_id == comment.thread_id and other.created_at < comment.created_at
+        ]
         items.append(
             Feedback(
                 id=comment.id,
@@ -330,12 +339,12 @@ def feedback_items(record: PullRequestRecord) -> list[Feedback]:
                 severity=_severity(comment.author, comment.body),
             )
         )
-    seen: dict[str, datetime] = {c.sha: c.committed_at for c in record.commits}
+    seen: dict[str, datetime] = {**(head_times or {}), **{c.sha: c.committed_at for c in record.commits}}
     for item in items:
         seen[item.anchor_sha] = min(item.created_at, seen.get(item.anchor_sha, item.created_at))
     heads = sorted(seen.items(), key=lambda kv: kv[1])
     for discussion in record.issue_comments:
-        before = [sha for sha, when in heads if when <= discussion.created_at]
+        before = [sha for sha, when in heads if when <= discussion.created_at] or [sha for sha, _ in heads[:1]]
         if discussion.body.strip() and before:
             items.append(
                 Feedback(
@@ -351,7 +360,7 @@ def feedback_items(record: PullRequestRecord) -> list[Feedback]:
     return sorted(items, key=lambda f: f.created_at)
 
 
-def extract_rounds(record: PullRequestRecord) -> list[ReviewRound]:
+def extract_rounds(record: PullRequestRecord, head_times: dict[str, datetime] | None = None) -> list[ReviewRound]:
     """Review rounds, one per commit that got feedback, in order of their first feedback; nothing is screened yet.
 
     For a head still in the PR, the round's commits run from the previous such head, and the later
@@ -361,7 +370,7 @@ def extract_rounds(record: PullRequestRecord) -> list[ReviewRound]:
     """
     position = {c.sha: i for i, c in enumerate(record.commits)}
     grouped: dict[str, list[Feedback]] = defaultdict(list)
-    for item in feedback_items(record):
+    for item in feedback_items(record, head_times):
         grouped[item.anchor_sha].append(item)
     ordered = sorted(grouped.items(), key=lambda kv: kv[1][0].created_at)
     final = record.commits[-1].sha if record.commits else record.head_sha
@@ -430,16 +439,36 @@ def rebased_base(clone: Path, pre_merge: str, base: str, sha: str) -> str:
     fork = _git(clone, "merge-base", pre_merge, sha).strip()
     if _git(clone, "merge-base", pre_merge, base).strip() == fork:
         return base
-    merged = subprocess.run(
-        ["git", "-C", str(clone), "merge-tree", "--write-tree", base, fork], capture_output=True, text=True
-    )
-    if merged.returncode == 0:
-        return merged.stdout.split("\n", 1)[0].strip()
+    merged = _merge_tree(clone, base, fork)
+    if merged is not None:
+        return merged
     for merge in _git(clone, "rev-list", "--merges", f"{base}..{sha}").split():
         if _git(clone, "merge-base", pre_merge, merge).strip() == fork:
+            parent = _git(clone, "rev-parse", f"{merge}^1").strip()
+            if parent == base:
+                return merge
+            # A force-pushed step: the PR's own changes between ``base`` and the merge come back as
+            # ``parent - base`` in the diff to ``sha`` (base's tree replayed onto the merge).
+            replayed = _merge_tree(clone, merge, base, merge_base=parent)
+            if replayed is not None:
+                return replayed
+            logger.warning("base=<%s>, sha=<%s> | the PR's changes before %s are left out", base, sha, merge)
             return merge
     logger.warning("base=<%s>, sha=<%s> | main's changes conflict with the PR; the step diff includes them", base, sha)
     return base
+
+
+def _merge_tree(clone: Path, ours: str, theirs: str, merge_base: str | None = None) -> str | None:
+    """The tree ``git merge-tree --write-tree`` makes, or None on a conflict or any other failure (logged)."""
+    extra = [f"--merge-base={merge_base}"] if merge_base else []
+    merged = subprocess.run(
+        ["git", "-C", str(clone), "merge-tree", "--write-tree", *extra, ours, theirs], capture_output=True, text=True
+    )
+    if merged.returncode == 0:
+        return merged.stdout.split("\n", 1)[0].strip()
+    if merged.returncode != 1:  # not a conflict: a missing blob, an old git
+        logger.warning("ours=<%s>, theirs=<%s> | merge-tree failed: %s", ours, theirs, merged.stderr.strip()[:300])
+    return None
 
 
 def _ineligible(item: Feedback, record: PullRequestRecord) -> str | None:
@@ -575,15 +604,20 @@ def comment_state(record: PullRequestRecord, round_: ReviewRound, comment: Feedb
 def link_candidates(
     comment: Feedback, round_: ReviewRound, clone: Path, committed: dict[str, datetime] | None = None
 ) -> tuple[list[str], bool]:
-    """Later states that could resolve ``comment``: made after it (FineCR 3.5), and for an inline comment,
-    changing its file, whether or not the merged PR still changes that file.
+    """Later states that could resolve ``comment``: made after it (FineCR 3.5), and changing its file (inline)
+    or any of the PR's files (general), whether or not the merged PR still changes that file.
 
-    ``committed`` gives PR commits' times; a force-pushed head has none and is kept, as it was reviewed later.
+    ``committed`` gives PR commits' times; a force-pushed head gets its git commit time. Steps that change
+    nothing relevant are left out before the ``MAX_CANDIDATES`` cut, so they can't push real fixes out.
     """
     times = committed or {}
-    later = [sha for sha in round_.later_commits if sha not in times or times[sha] > comment.created_at]
-    if comment.kind == "inline" and comment.path:
-        later = [sha for sha in later if comment.path in _step_files(clone, round_, sha, [comment.path])]
+
+    def made_after(sha: str) -> bool:
+        return (times[sha] if sha in times else commit_date(clone, sha)) > comment.created_at
+
+    later = [sha for sha in round_.later_commits if made_after(sha)]
+    paths = [comment.path] if comment.kind == "inline" and comment.path else round_.pr_files
+    later = [sha for sha in later if _step_files(clone, round_, sha, paths)]
     return later[:MAX_CANDIDATES], len(later) > MAX_CANDIDATES
 
 
@@ -711,7 +745,7 @@ async def label_record_async(
     clone = ensure_clone(record.repo, clones)
     merge = record.merge_commit_sha or record.head_sha
     ensure_commit(clone, merge)
-    rounds = extract_rounds(record)
+    rounds = extract_rounds(record, _head_times(record, clone))
     measure_rounds(rounds, clone, pre_merge_sha(clone, merge))
     modern = _git(clone, "rev-parse", f"{modern_ref}^{{commit}}").strip() if modern_ref else None
 
@@ -781,6 +815,19 @@ def label_record(
     record: PullRequestRecord, clones: Path, labelers: Labelers | None, modern_ref: str | None = "origin/HEAD"
 ) -> ReviewLabels:
     return run_async(lambda: label_record_async(record, clones, labelers, modern_ref))
+
+
+def _head_times(record: PullRequestRecord, clone: Path) -> dict[str, datetime]:
+    """Git commit times of the reviewed heads that are no longer in the PR (force-pushed away)."""
+    in_pr = {c.sha for c in record.commits}
+    anchors = {r.commit_sha for r in record.reviews} | {
+        c.original_commit_sha or c.commit_sha for c in record.review_comments
+    }
+    return {
+        sha: commit_date(clone, sha)
+        for sha in sorted(a for a in anchors if a and a not in in_pr)
+        if _fetchable(clone, sha)
+    }
 
 
 def _fetchable(clone: Path, sha: str) -> bool:

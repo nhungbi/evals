@@ -244,6 +244,24 @@ def test_repo_tools_read_inside_the_tree_only(tmp_path):
     assert read_patch(path="pkg/a.py") == "diff --git a/pkg/a.py b/pkg/a.py\n+two\n"
 
 
+def test_a_bad_search_pattern_is_reported_not_read_as_no_matches(tmp_path):
+    (tmp_path / "a.py").write_text("def load_config(path):\n    pass\n")
+    _, _, search_code, _ = rv.repo_tools(tmp_path, "")
+    assert search_code(pattern="load_config(").startswith("search failed:")
+    assert search_code(pattern=r"load_config\(") == "a.py:1:def load_config(path):\n"
+    assert search_code(pattern="missing_name") == "no matches"
+
+
+def test_a_comment_with_a_path_and_no_hunk_shows_no_hunk_block(tmp_path):
+    investigator = Scripted(_Findings=[{"findings": "ok"}])
+    judge = rv.CommentJudge(investigator=investigator, decider=Decider({"trustworthy": True}))
+    comment = rv.CommentToJudge(body="b", path="a.py", line=3)
+
+    run_async(lambda: rv.judge_comment(judge, tmp_path, "", "t", "", comment))
+
+    assert "<diff_hunk>" not in investigator.calls[0][1] and "file: a.py, line: 3" in investigator.calls[0][1]
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

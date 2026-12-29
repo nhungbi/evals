@@ -104,8 +104,15 @@ def test_criteria_are_finecr_table_2():
     ("body", "expected"),
     [
         ("**Important**: races", "important"),
-        ("**Issue (Important)**: x", "issue (important)"),
+        ("**Issue (Important)**: x", "important"),
+        ("**Issue** (Suggestion): For the tests", "suggestion"),
+        ("**Issue** (Important, API): A new s", "important"),
+        ("**Issue (Suggestion)**: z", "suggestion"),
+        ("**Issue**: no level", "issue"),
+        ("🟡 **Important: the cache leaks**", "important"),
+        ("🔵 **Suggestion: rename it**", "suggestion"),
         ("**Suggestion** (coverage): y", "suggestion"),
+        ("**Assessment**: Comment", None),
         ("Fixed in 9faf26f.", None),
     ],
 )
@@ -352,6 +359,105 @@ def test_step_diffs_cancel_out_main_merged_into_the_pr(tmp_path):
 
 def _changed(diff):
     return [line for line in diff.splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---")]
+
+
+def test_a_force_pushed_step_with_a_conflicting_merge_keeps_the_prs_fix(tmp_path):
+    """Head b was reviewed, then force-pushed away by an amended a (the fix in x.py), and a merges main, which
+    conflicts with the PR's f.txt. The step diff from b to the merge must still show the x.py fix."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / "f.txt").write_text("1\n")
+    (repo / "x.py").write_text("a\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    main0 = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "pr")
+    (repo / "f.txt").write_text("pr\n")
+    _git(repo, "commit", "-q", "-am", "pr")
+    reviewed = _git(repo, "rev-parse", "HEAD")
+    (repo / "x.py").write_text("fixed\n")
+    _git(repo, "commit", "-q", "--amend", "-am", "pr, amended with the fix")
+    _git(repo, "checkout", "-q", "main")
+    (repo / "f.txt").write_text("main\n")
+    _git(repo, "commit", "-q", "-am", "main change")
+    pre = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "pr")
+    subprocess.run([*GIT, "-C", str(repo), "merge", "-q", "--no-edit", "main"], capture_output=True)
+    (repo / "f.txt").write_text("pr and main\n")
+    _git(repo, "commit", "-q", "-am", "merge main")
+    merged = _git(repo, "rev-parse", "HEAD")
+    assert _git(repo, "merge-base", reviewed, merged) == main0, "the reviewed head was force-pushed away"
+
+    base = rc.rebased_base(repo, pre, reviewed, merged)
+
+    assert _changed(_git(repo, "diff", base, merged, "--", "x.py")) == ["-a", "+fixed"]
+    assert _git(repo, "diff", base, merged, "--", "f.txt") == "", "main's change and the conflict fix are left out"
+
+
+def test_general_comment_candidates_skip_steps_that_change_no_pr_file(tmp_path):
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / "a.py").write_text("a\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "c1")
+    c1 = _git(repo, "rev-parse", "HEAD")
+    (repo / "notes.txt").write_text("n\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "unrelated")
+    unrelated = _git(repo, "rev-parse", "HEAD")
+    (repo / "a.py").write_text("a2\n")
+    _git(repo, "commit", "-q", "-am", "fix")
+    fix = _git(repo, "rev-parse", "HEAD")
+    round_ = rc.ReviewRound(index=0, head_sha=c1, commits=[c1], later_commits=[unrelated, fix], pr_files=["a.py"])
+    general = rc.Feedback(id="g", kind="discussion", author=REVIEWER, body="b", created_at=_at(5), anchor_sha=c1)
+
+    candidates, _ = rc.link_candidates(general, round_, repo, {c1: _at(0), unrelated: _at(10), fix: _at(20)})
+
+    assert candidates == [fix], "a step with no change to a PR file doesn't use up a candidate slot"
+
+
+def test_a_force_pushed_head_committed_before_the_comment_is_not_a_candidate(tmp_path, monkeypatch):
+    round_ = rc.ReviewRound(index=0, head_sha="h", commits=["h"], later_commits=["old", "new"], pr_files=["a.py"])
+    pushed = {"old": _at(10), "new": _at(30)}
+    monkeypatch.setattr(rc, "commit_date", lambda clone, sha: pushed[sha])
+    monkeypatch.setattr(rc, "_step_files", lambda clone, round_, sha, paths: {"a.py"})
+    reply = rc.Feedback(id="r", kind="discussion", author=REVIEWER, body="b", created_at=_at(20), anchor_sha="h")
+
+    assert rc.link_candidates(reply, round_, tmp_path, {}) == (["new"], False)
+
+
+def test_an_inline_reply_sees_every_earlier_comment_in_its_thread():
+    record = _record(
+        [_commit("c1", 0)],
+        inline=[
+            _inline("i1", REVIEWER, "Handle None", "c1", 1),
+            _inline("i2", AUTHOR, "Which None?", "c1", 2, reply_to="i1"),
+            _inline("i3", REVIEWER, "parse(None)", "c1", 3, reply_to="i1"),
+        ],
+    )
+    (round_,) = rc.extract_rounds(record)
+    third = next(c for c in round_.comments if c.feedback.id == "i3")
+    assert third.feedback.thread == ["rev: Handle None", "dev: Which None?"]
+
+
+def test_discussion_is_placed_by_force_pushed_head_times_and_never_dropped():
+    record = _record(
+        [_commit("c2", 100)],
+        reviews=[
+            Review(id="r1", author=REVIEWER, state="COMMENTED", body="b1", submitted_at=_at(50), commit_sha="gone")
+        ],
+        discussion=[
+            IssueComment(id="early", author=REVIEWER, body="before any head", created_at=_at(1)),
+            IssueComment(id="d", author=REVIEWER, body="Re-reviewed at gone", created_at=_at(30)),
+        ],
+    )
+
+    rounds = rc.extract_rounds(record, head_times={"gone": _at(20)})
+
+    placed = {c.feedback.id: r.head_sha for r in rounds for c in r.comments}
+    assert placed == {"r1": "gone", "d": "gone", "early": "gone"}, "pushed at 20, so the comment at 30 is on it"
 
 
 def test_a_comment_whose_labeling_keeps_failing_is_dropped_not_the_pr(pr_clone, monkeypatch):

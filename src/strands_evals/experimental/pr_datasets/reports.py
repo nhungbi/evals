@@ -13,7 +13,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 from .address_review import AddressCase, AddressGrade
 from .fix_cases import FixCase, FixGrade
@@ -132,9 +132,14 @@ def address_report(cases: Sequence[AddressCase], grades: Mapping[str, AddressGra
 
 
 class ActedOn(BaseModel):
+    """``no_candidate``: actionable comments with no later commit that could act on them (the round's last
+    head, or no later change to their file). They can't be acted on in the data, so the rate leaves them out."""
+
     actionable: int
     acted_on: int
+    no_candidate: int = 0
 
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def rate(self) -> float | None:
         return self.acted_on / self.actionable if self.actionable else None
@@ -159,9 +164,10 @@ class OnlineReport(BaseModel):
 
 
 def online_report(labels: Iterable[ReviewLabels]) -> OnlineReport:
-    """Acted-on rates over comments in used rounds that were screened actionable, fit a criterion and went
-    to the linker (actionable comments that fit no criterion are dropped before linking, so not counted)."""
-    counts: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    """Acted-on rates over comments in used rounds that were screened actionable, fit a criterion and had a
+    later commit to link (actionable comments that fit no criterion are dropped before linking, so not counted;
+    those with no candidate are counted apart, as ``no_candidate``)."""
+    counts: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
     compliance: list[Compliance] = []
     for record in labels:
         for round_ in record.rounds:
@@ -176,12 +182,15 @@ def online_report(labels: Iterable[ReviewLabels]) -> OnlineReport:
                 if c.feedback.author.type == AuthorType.STRANDLY:
                     keys = ["strandly", f"strandly:{c.feedback.severity or 'unlabeled'}"]
                 for key in keys:
+                    if not c.link.candidates:
+                        counts[key][2] += 1
+                        continue
                     counts[key][0] += 1
                     counts[key][1] += c.link.acted_on
 
     def acted(key: str) -> ActedOn:
-        actionable, acted_on = counts.get(key, [0, 0])
-        return ActedOn(actionable=actionable, acted_on=acted_on)
+        actionable, acted_on, no_candidate = counts.get(key, [0, 0, 0])
+        return ActedOn(actionable=actionable, acted_on=acted_on, no_candidate=no_candidate)
 
     severities = sorted(k.split(":", 1)[1] for k in counts if k.startswith("strandly:"))
     return OnlineReport(

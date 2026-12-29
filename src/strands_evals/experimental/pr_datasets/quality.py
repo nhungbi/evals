@@ -34,7 +34,8 @@ _MIN_HINT_NAME = 4
 _IDENTIFIER = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 _URL = re.compile(r"https?://\S+")
 _ISSUE_REF = re.compile(r"(?<![\w#&/])#\d+\b|\b[\w.-]+/[\w.-]+#\d+\b")
-_PORT = re.compile(r"\[PORT\]|\b(TS|TypeScript)\s*(→|->|to)\s*(Py|Python)\b|\bport (of|from)\b", re.IGNORECASE)
+_PORT = re.compile(r"\[PORT\]|\b(TS|TypeScript)\s*(→|->|to)\s*(Py|Python)\b", re.IGNORECASE)
+"""A ``[PORT]`` issue or a TS→Py statement; "port of/from" alone is network-port wording too often."""
 
 
 class Interface(BaseModel):

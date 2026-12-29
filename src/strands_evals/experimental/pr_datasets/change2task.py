@@ -44,6 +44,7 @@ from .environment import (
     ensure_commit,
     export_tree,
     freeze,
+    patch_paths,
     pre_merge_sha,
     spec_for,
 )
@@ -94,6 +95,8 @@ PROTECTED_PATTERNS = (".git/**", ".github/**", "**/.DS_Store", "**/__pycache__/*
 DEPENDENCY_MANIFESTS = frozenset(
     {"Cargo.toml", "go.mod", "package.json", "pom.xml", "pyproject.toml", "requirements.txt", "setup.cfg", "setup.py"}
 )
+DOC_SUFFIXES = (".md", ".rst", ".adoc")
+"""Docs the released ``case_from_commit`` leaves out of the source change."""
 LOCKFILE_NAMES = frozenset(
     {"Cargo.lock", "Pipfile.lock", "package-lock.json", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "yarn.lock"}
 )
@@ -115,7 +118,6 @@ _CHANGE2TASK_TEST_PATTERNS = (
     re.compile(r"(?:_|\.)(?:test|spec)\.[^/]+$"),
 )
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@[ ]?(.*)")
-_TEST_NAME = re.compile(r"(?:async\s+)?def\s+(test_\w+)")
 _GIT_IDENTITY = ["-c", "user.name=pr-datasets", "-c", "user.email=pr-datasets@localhost", "-c", "commit.gpgsign=false"]
 
 
@@ -570,7 +572,7 @@ class _Inputs:
     test_files: list[str]
     test_support: list[str]
     source_profile: ChangeProfile
-    source_targets: int | None
+    source_targets: int
     allowed: list[str]
     history_tests: str
     pre: str
@@ -604,7 +606,7 @@ def build_change2task_case(
     ensure_commit(clone, modern)
     pre = pre_merge_sha(clone, record.merge_commit_sha)
     out = work / record.repo.replace("/", "__") / f"pr-{record.number}-c2t"
-    modern_tree = out / "modern"
+    modern_tree = out / f"modern-{modern[:12]}"  # by SHA, so a run on a newer base doesn't reuse an old tree
     if not modern_tree.exists():
         export_tree(clone, modern, modern_tree)
     package_dir = spec_for(clone, record.repo, modern, modern_tree).package_dir
@@ -614,12 +616,23 @@ def build_change2task_case(
             record, f"the package moved from {old_dir}/ to {package_dir}/; only a move from the root is mapped"
         )
     source_patch, history_tests, changed_tests = split_diff(clone, pre, record.merge_commit_sha, old_dir)
+    # The released ``case_from_commit`` leaves docs out of the change to undo.
+    source_patch = _without_paths(source_patch, lambda path: path.lower().endswith(DOC_SUFFIXES))
+    source_targets = _tests_touched(
+        clone, pre, record.merge_commit_sha, [p for p in changed_tests if is_test_module(p)]
+    )
     if old_dir != package_dir:
         # The repo became a monorepo after the PR (harness-sdk's strands-py/): map root paths into the package.
         source_patch, history_tests = _relocate(source_patch, package_dir), _relocate(history_tests, package_dir)
         changed_tests = [f"{package_dir}/{p}" for p in changed_tests]
     if not source_patch or not history_tests:
         return _skip(record, "needs both a source change and a test change")
+    if not source_targets:
+        return _skip(record, "the PR's test change adds or changes no test function")
+    allowed = ["**"] if package_dir == "." else [f"{package_dir}/*"]
+    if bad := forbidden_paths([f.path for f in parse_patch(source_patch)], allowed):
+        # As the released code does: a change that touches these can never be undone within scope.
+        return _skip(record, f"the PR's source change touches paths a task patch may not change: {bad}")
     test_files = [p for p in changed_tests if is_test_module(p) and (modern_tree / p).is_file()]
     if not test_files:
         return _skip(record, "the PR's test modules are not on the modern base")
@@ -635,8 +648,8 @@ def build_change2task_case(
         test_files=test_files,
         test_support=test_support,
         source_profile=patch_profile(source_patch),
-        source_targets=_tests_touched(history_tests) or None,
-        allowed=["**"] if package_dir == "." else [f"{package_dir}/*"],
+        source_targets=source_targets,
+        allowed=allowed,
         history_tests=history_tests,
         pre=pre,
     )
@@ -783,7 +796,7 @@ def _check(inputs: _Inputs, candidate: _Candidate, repeats: int) -> FixCase | st
         return "no regression check: no test passes in all three states"
     restoration = patch_profile(candidate.restore_patch, len(targets), len(regressions))
     source = inputs.source_profile.model_copy(
-        update={"target_checks": inputs.source_targets or len(targets), "regression_checks": len(regressions)}
+        update={"target_checks": inputs.source_targets, "regression_checks": len(regressions)}
     )
     report = compare_profiles(source, restoration)
     if not report.passed:
@@ -880,18 +893,44 @@ def _defined_at(clone: Path, sha: str, name: str) -> bool:
     return found.returncode == 0
 
 
-def _tests_touched(test_patch: str) -> int:
-    """Test functions a test patch adds or changes: added ``def test_`` lines and hunks inside a test."""
-    names = set()
-    for file in parse_patch(test_patch):
-        for hunk in file.hunks:
-            if match := _TEST_NAME.search(hunk.section):
-                if any(line.kind in "+-" for line in hunk.lines):
-                    names.add((file.path, match.group(1)))
-            for line in hunk.lines:
-                if line.kind == "+" and (match := _TEST_NAME.search(line.value)):
-                    names.add((file.path, match.group(1)))
-    return len(names)
+def _tests_touched(clone: Path, pre: str, merge: str, paths: list[str]) -> int:
+    """Test functions the PR adds or changes in ``paths``: new at ``merge``, or with a different body than at
+    ``pre`` (compared with ``ast``, as the released ``history._discover`` does)."""
+    count = 0
+    for path in paths:
+        before, after = _tests_in(_show(clone, pre, path)), _tests_in(_show(clone, merge, path))
+        count += sum(1 for name, dumped in after.items() if before.get(name) != dumped)
+    return count
+
+
+def _tests_in(source: str | None) -> dict[str, str]:
+    """``ast.dump`` of each test function (``test_*``, at module level or in a ``Test*`` class) by qualified name."""
+    if source is None:
+        return {}
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    found = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+            found[node.name] = ast.dump(node)
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test"):
+                    found[f"{node.name}.{item.name}"] = ast.dump(item)
+    return found
+
+
+def _show(clone: Path, sha: str, path: str) -> str | None:
+    shown = subprocess.run(["git", "-C", str(clone), "show", f"{sha}:{path}"], capture_output=True, text=True)
+    return shown.stdout if shown.returncode == 0 else None
+
+
+def _without_paths(patch: str, drop: Callable[[str], bool]) -> str:
+    """``patch`` without the files ``drop`` picks (by their new path, or old path for a deletion)."""
+    parts = re.split(r"(?m)^(?=diff --git )", patch)
+    return "".join(part for part in parts if not (part.strip() and any(drop(p) for p in patch_paths(part))))
 
 
 def _scratch_repo(tree: Path, repo: Path) -> None:

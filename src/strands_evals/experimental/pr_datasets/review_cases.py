@@ -666,6 +666,8 @@ def repo_tools(tree: Path, patch: str) -> list[Any]:
             capture_output=True,
             text=True,
         )
+        if done.returncode > 1:  # grep's exit 2: a bad pattern, not a search that found nothing
+            return f"search failed: {done.stderr.strip()[:300]}; escape regex characters such as ( [ * to match them"
         return _clip(done.stdout.replace(str(root) + "/", "")) or "no matches"
 
     @tool
@@ -689,7 +691,8 @@ async def judge_comment(
     state: str = "the reviewed head, with the patch applied",
 ) -> Trust:
     line = f", line: {comment.line}" if comment.line else ""
-    where = f"file: {comment.path}{line}\n<diff_hunk>\n{comment.diff_hunk}\n</diff_hunk>\n" if comment.path else ""
+    hunk = f"<diff_hunk>\n{comment.diff_hunk}\n</diff_hunk>\n" if comment.diff_hunk else ""
+    where = f"file: {comment.path}{line}\n{hunk}" if comment.path else ""
     prompt = (
         f"<pull_request>\ntitle: {title}\n\n{body}\n</pull_request>\n\n"
         f"<review_comment kind={comment.kind!r}>\n{where}<text>\n{comment.body}\n</text>\n</review_comment>"

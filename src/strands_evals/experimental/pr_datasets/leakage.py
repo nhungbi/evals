@@ -13,6 +13,7 @@ Option B (an LLM judge for lookups no rule lists, such as a mirror site) is not 
 """
 
 import re
+import shlex
 from collections.abc import Iterator
 from typing import Any
 
@@ -24,9 +25,12 @@ from .environment import DENIED_HOSTS
 PACKAGES = {"strands-agents/harness-sdk": ("strands-agents",), "strands-agents/evals": ("strands-agents-evals",)}
 """The PyPI distributions each pilot repo releases; case metadata ``packages`` overrides it."""
 
-_GIT_FUTURE = re.compile(
-    r"\bgit\b.*?\s(?:fetch|pull|ls-remote|reflog)\b|\bgit\b.*?\slog\b.*\s--all\b|\bgit\b.*?\s(?:checkout|switch)\s+origin/"
+_GIT_OPTION_WITH_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"})
+_GIT_REMOTE_READS = frozenset({"fetch", "pull", "ls-remote", "reflog"})
+_CONTENT_ARGUMENTS = frozenset(
+    {"content", "contents", "file_text", "new_str", "old_str", "new_string", "old_string", "insert_text", "new_content"}
 )
+"""Arguments that hold file text for write and edit tools: a GitHub link in edited code isn't a lookup."""
 _GH_CLI = re.compile(r"(?:^|[\s(])gh\s+(?:api|pr|issue|repo|search)\b")
 _PIN_OVERRIDE = re.compile(r"--exclude-newer\b|\bUV_EXCLUDE_NEWER\s*=")
 _COMMAND_SPLIT = re.compile(r"\n|;|&&|\|\|?")
@@ -54,14 +58,40 @@ def find_lookups(
             hit = _first(
                 [("web", rx) for rx in hosts]
                 + [("web", rx) for rx in task_refs]
-                + [("future_commit", _GIT_FUTURE), ("future_commit", _GH_CLI), ("package", _PIN_OVERRIDE)]
+                + [("future_commit", _GH_CLI), ("package", _PIN_OVERRIDE)]
                 + ([("package", package)] if package else []),
                 command,
-            )
+            ) or _git_future(command)
             if hit:
                 found.append((index, *hit))
                 break
     return found
+
+
+def _git_future(command: str) -> tuple[str, str] | None:
+    """A git command whose subcommand reads refs beyond the start commit: fetch, pull, ls-remote, reflog,
+    ``log --all``, or checking out ``origin/...``. The subcommand is the first word after ``git`` and its
+    options, so a commit message or a ``git grep`` pattern that says "fetch" doesn't count."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    for start, word in enumerate(words):
+        if word.rsplit("/", 1)[-1] != "git":
+            continue
+        index = start + 1
+        while index < len(words) and words[index].startswith("-"):
+            index += 2 if words[index] in _GIT_OPTION_WITH_VALUE else 1
+        if index >= len(words):
+            continue
+        sub, rest, head = words[index], words[index + 1 :], " ".join(words[start : index + 1])
+        if sub in _GIT_REMOTE_READS:
+            return "future_commit", head
+        if sub == "log" and "--all" in rest:
+            return "future_commit", f"{head} --all"
+        if sub in ("checkout", "switch") and (ref := next((w for w in rest if w.startswith("origin/")), None)):
+            return "future_commit", f"{head} {ref}"
+    return None
 
 
 def _first(rules: list[tuple[str, re.Pattern[str]]], text: str) -> tuple[str, str] | None:
@@ -72,12 +102,13 @@ def _first(rules: list[tuple[str, re.Pattern[str]]], text: str) -> tuple[str, st
 
 
 def _strings(value: Any) -> Iterator[str]:
-    """Every string in a tool call's arguments, nested values included."""
+    """Every string in a tool call's arguments, nested values included, except file text for writes and edits."""
     if isinstance(value, str):
         yield value
     elif isinstance(value, dict):
-        for item in value.values():
-            yield from _strings(item)
+        for key, item in value.items():
+            if key not in _CONTENT_ARGUMENTS:
+                yield from _strings(item)
     elif isinstance(value, (list, tuple)):
         for item in value:
             yield from _strings(item)

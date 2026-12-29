@@ -192,6 +192,14 @@ def _rounds(labels: ReviewLabels | None, given: bool) -> dict[str, Any]:
         return _step("Review rounds", "skipped", "no review round")
     used = [r for r in labels.rounds if r.skipped is None]
     comments = [c for r in used for c in r.comments]
+    if not used:
+        reasons = Counter(r.skipped for r in labels.rounds)
+        return _step("Review rounds", "skipped", "no used round", [f"skipped, {k}: {n}" for k, n in reasons.items()])
+    # Dropped before screening (the eligibility rule) means there was nothing to label.
+    if all(c.dropped and c.actionable is None and c.dropped != "labeling failed" for c in comments):
+        dropped_all = Counter(c.dropped for c in comments)
+        details = [f"dropped, {reason}: {n}" for reason, n in dropped_all.most_common()]
+        return _step("Review rounds", "skipped", "no eligible comment", details)
     dropped = Counter(c.dropped for c in comments if c.dropped)
     labeled = any(c.actionable is not None for c in comments)
     acted = sum(len(kept) for _, kept in labels.acted_on())

@@ -109,3 +109,15 @@ def test_a_pr_opened_by_github_actions_is_not_strandly():
     record.author = Author(login="github-actions[bot]")
     tag_records([record])
     assert record.author.type == AuthorType.OTHER_BOT
+
+
+def test_a_merge_from_main_note_relates_nothing():
+    """harness-sdk #7287: "merges `main` again after #7314", sharing only a changelog with #7314."""
+    a = _record(1, body="- `7de0fe7a0` merges `main` again after #2: the docs take main's layout")
+    follow_up = _record(3, body="Follow-up to #2, merged main after review")
+    b = _record(2)
+    a.files = b.files = follow_up.files = ["docs/DIVERGENCES.md"]
+
+    tag_records([a, b, follow_up])
+
+    assert a.related_prs == [] and follow_up.related_prs == [2], "only the mention inside the merge note is ignored"

@@ -142,12 +142,40 @@ def test_find_lookups():
         ("git diff -- src/strands/tools/fetch_tool.py", None),
         ("git status\nls tests/pull_requests", None),
         ("search strands-agents/harness-sdk#7281", None),
+        ('git commit -am "handle pull request events"', None),
+        ("git grep -n fetch src/", None),
+        ("git log --oneline -S reflog", None),
+        ("git -c core.pager=cat -C /app pull --ff-only", ("future_commit", "git -c core.pager=cat -C /app pull")),
+        ("git checkout -q origin/main", ("future_commit", "git checkout origin/main")),
     ],
 )
 def test_find_lookups_rules(command, expected):
     calls = [ToolCall(name="shell", arguments={"command": command})]
     found = find_lookups(calls, "strands-agents/harness-sdk", 728)
     assert found == ([(0, *expected)] if expected else [])
+
+
+def test_file_text_in_edits_is_not_a_lookup():
+    link = '"""See https://github.com/strands-agents/harness-sdk/issues/1."""'
+    calls = [
+        ToolCall(name="editor", arguments={"command": "str_replace", "path": "a.py", "old_str": link, "new_str": "x"}),
+        ToolCall(name="file_write", arguments={"path": "pyproject.toml", "content": f"Homepage = {link}"}),
+        ToolCall(name="http", arguments={"url": "https://github.com/strands-agents/harness-sdk/pull/728.diff"}),
+    ]
+    assert find_lookups(calls, "strands-agents/harness-sdk", 728) == [(2, "web", "github.com")]
+
+
+def test_port_tag_is_only_for_sdk_ports():
+    assert "port" in tag_case("[PORT] Keep unknown blocks (TS→Py)", "", [])[0]
+    assert "port" not in tag_case("The server reads the port from the PORT env var", "", [])[0]
+
+
+def test_find_leaks_flags_only_names_that_are_private_themselves():
+    plain = Interface(kind="Method", qualname="_Store.load", path="src/strands/_store.py", signature="load(self)")
+    private = Interface(kind="Function", qualname="_evict", path="src/strands/cache.py", signature="_evict()")
+    statement = "The store forgets its progress; load it when the run restarts, and _evict less often."
+    leaks = find_leaks(statement, "", [plain, private, private])
+    assert [(leak.kind, leak.text) for leak in leaks] == [("private_name", "_evict")]
 
 
 def _verdict(clarity, scope):

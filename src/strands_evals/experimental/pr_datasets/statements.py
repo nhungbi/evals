@@ -65,9 +65,10 @@ def find_leaks(statement: str, source_patch: str, interfaces: list[Interface]) -
         filename = path.rsplit("/", 1)[-1]
         if filename in statement:
             leaks.append(StatementLeak(kind="file", text=filename))
-    for interface in interfaces:
-        if not interface.public and re.search(rf"\b{re.escape(interface.name)}\b", statement):
-            leaks.append(StatementLeak(kind="private_name", text=interface.name))
+    # Only names that are private themselves: a public method of a private class is often a plain word ("load").
+    for name in sorted({i.name for i in interfaces if i.name.startswith("_") and not i.name.startswith("__")}):
+        if re.search(rf"\b{re.escape(name)}\b", statement):
+            leaks.append(StatementLeak(kind="private_name", text=name))
     for line in source_patch.splitlines():
         code = line[1:].strip()
         if line.startswith("+") and not line.startswith("+++") and len(code) >= MIN_CODE_LINE and code in statement:

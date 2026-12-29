@@ -201,7 +201,11 @@ def test_online_report_counts_screened_linked_comments_in_used_rounds():
             anchor_sha="h",
             severity=severity,
         )
-        link = Link(status="resolved" if acted else "not resolved", commits=["c"] if acted else [])
+        link = Link(
+            status="resolved" if acted else "not resolved",
+            commits=["c"] if acted else [],
+            candidates=[] if acted is None else ["c"],
+        )
         # A comment that fits no criterion is dropped before linking, so it has no link.
         return LabeledComment(feedback=feedback, actionable=True, criterion=criterion, link=link if criterion else None)
 
@@ -214,6 +218,7 @@ def test_online_report_counts_screened_linked_comments_in_used_rounds():
             comment(AuthorType.STRANDLY, "important", True),
             comment(AuthorType.STRANDLY, "suggestion", False),
             comment(AuthorType.STRANDLY, None, True),
+            comment(AuthorType.STRANDLY, "suggestion", None),
             comment(AuthorType.HUMAN, None, True),
             comment(AuthorType.HUMAN, None, True, criterion=None),
         ],
@@ -225,9 +230,10 @@ def test_online_report_counts_screened_linked_comments_in_used_rounds():
 
     report = reports.online_report([labels])
 
-    assert (report.strandly.actionable, report.strandly.acted_on) == (3, 2)
+    assert (report.strandly.actionable, report.strandly.acted_on, report.strandly.no_candidate) == (3, 2, 1)
     assert report.strandly_by_severity["suggestion"].rate == 0.0 and "unlabeled" in report.strandly_by_severity
     assert (report.human.actionable, report.human.rate) == (1, 1.0)
+    assert report.model_dump()["strandly"]["rate"] == 2 / 3, "the rate is in the saved report"
 
 
 def test_by_split_groups_items():
