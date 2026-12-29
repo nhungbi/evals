@@ -7,13 +7,21 @@ import shutil
 import subprocess
 import sys
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
 from strands.decisions import DecisionModel
 
 from ..._async import run_async
-from .address_review import AddressCase, Requirement, build_address_cases, derive_checklist, push_back_cases
+from .address_review import (
+    AddressCase,
+    Requirement,
+    build_address_cases,
+    derive_checklist,
+    push_back_cases,
+    resolution_tests,
+)
 from .change2task import build_change2task_case, modern_base
 from .dashboard import build_dashboard
 from .environment import ContainerRuntime, check_environment, ensure_clone
@@ -119,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         "review-cases", help="build review cases (task type 2) from `review-labels` output, one per review round"
     )
     cases.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
-    cases.add_argument("--labels", type=Path, required=True, help="directory `review-labels --model` wrote")
+    cases.add_argument("--labels", type=_directory, required=True, help="directory `review-labels --model` wrote")
     cases.add_argument("--work", type=Path, required=True, help="directory for clones and checkouts")
     cases.add_argument("--out", type=Path, required=True, help="directory to save one JSON file per case in")
     cases.add_argument(
@@ -130,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
         help="build address-review cases (task type 3) and push-back cases from `review-labels --model` output",
     )
     address.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
-    address.add_argument("--labels", type=Path, required=True, help="directory `review-labels --model` wrote")
+    address.add_argument("--labels", type=_directory, required=True, help="directory `review-labels --model` wrote")
     address.add_argument("--work", type=Path, required=True, help="directory for clones, checkouts and test images")
     address.add_argument("--out", type=Path, required=True, help="directory to save one JSON file per case in")
     address.add_argument(
@@ -146,11 +154,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     dash.add_argument("--store", type=Path, required=True, help="directory `mine` saved records in")
     dash.add_argument("--out", type=Path, required=True, help="HTML file to write; open it in a browser")
-    dash.add_argument("--labels", type=Path, help="directory `review-labels` wrote")
-    dash.add_argument("--fix-cases", type=Path, help="directory `fix-cases` wrote")
-    dash.add_argument("--review-cases", type=Path, help="directory `review-cases` wrote")
-    dash.add_argument("--address-cases", type=Path, help="directory `address-cases` wrote")
-    dash.add_argument("--cutoff", type=parse_cutoff, help="training cutoff for the split column, e.g. 2026-06-30")
+    dash.add_argument("--labels", type=_directory, help="directory `review-labels` wrote")
+    dash.add_argument("--fix-cases", type=_directory, help="directory `fix-cases` wrote")
+    dash.add_argument("--review-cases", type=_directory, help="directory `review-cases` wrote")
+    dash.add_argument("--address-cases", type=_directory, help="directory `address-cases` wrote")
+    dash.add_argument("--cutoff", type=_cutoff, help="training cutoff for the split column, e.g. 2026-06-30")
     split = commands.add_parser(
         "split", help="assign each mined PR to the held-out test set or training, keeping related PRs together"
     )
@@ -158,8 +166,9 @@ def main(argv: list[str] | None = None) -> int:
     split.add_argument(
         "--cutoff",
         required=True,
-        type=parse_cutoff,
-        help="the evaluated model's training cutoff, e.g. 2026-06-30; later merges are test",
+        type=_cutoff,
+        help="the evaluated model's training cutoff, e.g. 2026-06 or 2026-06-30; PRs opened, first committed "
+        "and merged after it are test",
     )
     split.add_argument("--out", type=Path, required=True, help="JSON file for one decision per PR")
     judge = commands.add_parser(
@@ -168,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     source = judge.add_mutually_exclusive_group(required=True)
     source.add_argument("--crjudgebench", type=Path, help="a CRJudgeBench JSONL split, e.g. test.jsonl")
-    source.add_argument("--cases", type=Path, help="directory `review-cases` wrote")
+    source.add_argument("--cases", type=_directory, help="directory `review-cases` wrote")
     judge.add_argument(
         "--model",
         required=True,
@@ -201,8 +210,28 @@ def _positive(text: str) -> int:
     return value
 
 
+def _directory(text: str) -> Path:
+    """An input directory that must exist, so a mistyped path isn't read as an empty step output."""
+    path = Path(text)
+    if not path.is_dir():
+        raise argparse.ArgumentTypeError(f"no directory {text}")
+    return path
+
+
+def _cutoff(text: str) -> datetime:
+    try:
+        return parse_cutoff(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("use YYYY-MM, YYYY-MM-DD or an ISO time, e.g. 2026-06-30T12:00Z") from None
+
+
 def _mine(args: argparse.Namespace) -> int:
-    new = mine_merged_prs(GitHubClient(), args.repo, args.limit, path_prefix=args.path_prefix)
+    def save_page(page: list[PullRequestRecord]) -> None:
+        # Saved as each page arrives, so a later failed page doesn't lose the ones before it.
+        tag_records(page)
+        save_records(page, args.out)
+
+    new = mine_merged_prs(GitHubClient(), args.repo, args.limit, path_prefix=args.path_prefix, on_page=save_page)
 
     # Retag the whole store so related PRs are linked across runs.
     by_key = {(r.repo, r.number): r for r in load_records(args.out)}
@@ -218,7 +247,6 @@ def _mine(args: argparse.Namespace) -> int:
 def _env_check(args: argparse.Namespace) -> int:
     records = _newest(args.store, args.repo, args.limit)
     if not records:
-        sys.stderr.write(f"no records for {args.repo} in {args.store}; run `mine` first\n")
         return 1
     runtime = _runtime(args.runtime)
     if runtime is None:
@@ -247,8 +275,10 @@ def _fix_cases(args: argparse.Namespace) -> int:
         def generate(record: PullRequestRecord, source_patch: str) -> str:
             return generate_statement(record.title, record.body, source_patch, args.statement_model)
 
-    records = [r for r in _newest(args.store, args.repo, limit=None) if args.statement_model or problem_statement(r)]
-    records = records[: args.limit]
+    newest = _newest(args.store, args.repo, limit=None)
+    if not newest:
+        return 1
+    records = [r for r in newest if args.statement_model or problem_statement(r)][: args.limit]
     if not records:
         sys.stderr.write(f"no records with a linked issue for {args.repo} in {args.store}; run `mine` first\n")
         return 1
@@ -299,7 +329,6 @@ def _fix_cases(args: argparse.Namespace) -> int:
 def _review_labels(args: argparse.Namespace) -> int:
     records = _newest(args.store, args.repo, args.limit)
     if not records:
-        sys.stderr.write(f"no records for {args.repo} in {args.store}; run `mine` first\n")
         return 1
     labelers = None
     if args.model:
@@ -317,6 +346,9 @@ def _review_labels(args: argparse.Namespace) -> int:
 
 def _review_cases(args: argparse.Namespace) -> int:
     records = {(r.repo, r.number): r for r in load_records(args.store)}
+    if not records:
+        sys.stderr.write(f"no records in {args.store}; run `mine` first\n")
+        return 1
     call = agent_call(args.model) if args.model else None
     args.out.mkdir(parents=True, exist_ok=True)
     built = failed = 0
@@ -346,6 +378,9 @@ def _review_cases(args: argparse.Namespace) -> int:
 
 def _address_cases(args: argparse.Namespace) -> int:
     records = {(r.repo, r.number): r for r in load_records(args.store)}
+    if not records:
+        sys.stderr.write(f"no records in {args.store}; run `mine` first\n")
+        return 1
     call = agent_call(args.model) if args.model else None
     judge = llm_judge(args.model) if args.model else None
     runtime = None
@@ -359,7 +394,8 @@ def _address_cases(args: argparse.Namespace) -> int:
         if record is None:
             sys.stderr.write(f"no record for {labels.repo}#{labels.pr} in {args.store}; skipped\n")
             continue
-        for case in build_address_cases(labels, record, args.work / "clones", args.work / "tests", runtime):
+        # Resolution tests (image builds and reruns) come after the checklist, so a case that gets none costs none.
+        for case in build_address_cases(labels, record, args.work / "clones"):
             if call is not None and judge is not None:
                 tree = checkout_head(
                     case.repo, case.head_sha, args.work / "clones", args.work / "checkouts" / case.case_id
@@ -370,6 +406,11 @@ def _address_cases(args: argparse.Namespace) -> int:
                     logging.warning("case=<%s> | no checklist, skipped: %s", case.case_id, error)
                     counts["skipped with no checklist"] += 1
                     continue
+            if runtime is not None and case.developer_test_patch:
+                clone = ensure_clone(case.repo, args.work / "clones")
+                case.resolution_tests = resolution_tests(
+                    case, record, clone, case.developer_test_patch, args.work / "tests", runtime
+                )
             counts["cases"] += 1
             counts["with resolution tests"] += case.resolution_tests is not None
             for c in [case, *push_back_cases(case)]:
@@ -435,6 +476,7 @@ def _judge_check(args: argparse.Namespace) -> int:
                         "example_id": e.example_id,
                         "kind": e.kind,
                         "label": e.label,
+                        "needs_check": e.needs_check,
                         **(v.model_dump() if v else {"error": True}),
                     }
                     for e, v in zip(examples, verdicts, strict=True)
@@ -444,8 +486,11 @@ def _judge_check(args: argparse.Namespace) -> int:
         )
     )
     sys.stdout.write(f"{check.model_dump_json(indent=2)}\n")
-    if check.examples and check.errors == check.examples:
+    if verdicts and all(v is None for v in verdicts):
         sys.stderr.write("every judge call failed (check Bedrock credentials and the model ID); no result\n")
+        return 1
+    if not check.examples:
+        sys.stderr.write("no example has a confirmed label (only unchecked location copies); no result\n")
         return 1
     return 0
 
@@ -481,8 +526,19 @@ def _review_summary(results: list[ReviewLabels], out: Path, labeled: bool) -> st
     return "\n".join(lines) + "\n"
 
 
+RENAMED_REPOS = {"strands-agents/sdk-python": "strands-agents/harness-sdk"}
+"""Old names GitHub still redirects (lower case); the miner saves the current name."""
+
+
 def _newest(store: Path, repo: str, limit: int | None) -> list[PullRequestRecord]:
-    records = (r for r in load_records(store) if r.repo == repo)
+    """The newest ``repo`` records by merge date, matching the name in any case or by an old name; says on
+    stderr which repos the store has when none match."""
+    stored = load_records(store)
+    wanted = RENAMED_REPOS.get(repo.lower(), repo.lower())
+    records = [r for r in stored if r.repo.lower() == wanted]
+    if not records:
+        has = ", ".join(sorted({r.repo for r in stored})) or "no records"
+        sys.stderr.write(f"no records for {repo} in {store} (it has {has}); run `mine` first\n")
     return sorted(records, key=lambda r: r.merged_at, reverse=True)[:limit]
 
 

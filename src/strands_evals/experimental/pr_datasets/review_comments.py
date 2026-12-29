@@ -153,8 +153,14 @@ _SEVERITY = re.compile(r"^\W*\*\*\s*(\w+)\s*(?:\((\w+)[^)]*\))?[^*\n]*\*\*\s*(?:
 """Strandly's bold opener: ``**Important**``, ``**Issue (Important)**``, ``**Issue** (Suggestion, API)`` or
 ``🟡 **Important: ...**``; a level in parentheses wins over the bold word."""
 SEVERITIES = ("critical", "important", "suggestion", "nit", "question")
-_FIX_REPORT = re.compile(r"\s*(?:Fixed|Checked|Addressed|Done) in\b", re.IGNORECASE)
-_DIFF_FILE = re.compile(r"^diff --git a/(\S+) b/(\S+)$", re.MULTILINE)
+_FIX_REPORT = re.compile(
+    r"\s*(?:Checked in\b|(?:@[\w-]+[\s,]+)*(?:(?:good catch|confirmed)[.,!]?\s+(?:and\s+)?)?"
+    r"(?:this is\s+|it's\s+|mostly\s+)?(?:fixed|addressed|done|resolved|removed|added|applied|reverted|updated|pushed)"
+    r"\b(?:[^.\n]{0,40}?\s(?:in|at))?\s+`?[0-9a-f]{7,40}\b)",
+    re.IGNORECASE,
+)
+"""Strandly reporting a fix it pushed: ``Fixed in abc1234``, ``@dev Done in ...``, ``This is fixed at ...``,
+``Pushed `abc1234```, ``Added the row in ...``, or the older ``Checked in ...``."""
 
 
 class Feedback(BaseModel):
@@ -433,8 +439,8 @@ def rebased_base(clone: Path, pre_merge: str, base: str, sha: str) -> str:
 
     When ``sha`` forked from a newer main than ``base`` (a merge from main or a rebase in between), this is
     ``base`` with main's changes up to that fork point merged in. If that merge conflicts, it is the PR's own
-    newest merge-from-main commit in ``base..sha`` (its conflict resolutions are left out); with none (a
-    rebase that conflicts), ``base``, with a warning.
+    newest merge-from-main commit in ``sha`` but not in ``base`` or main (its conflict resolutions are left
+    out); with none (a rebase that conflicts), ``base``, with a warning.
     """
     fork = _git(clone, "merge-base", pre_merge, sha).strip()
     if _git(clone, "merge-base", pre_merge, base).strip() == fork:
@@ -442,7 +448,8 @@ def rebased_base(clone: Path, pre_merge: str, base: str, sha: str) -> str:
     merged = _merge_tree(clone, base, fork)
     if merged is not None:
         return merged
-    for merge in _git(clone, "rev-list", "--merges", f"{base}..{sha}").split():
+    # Not main's own merges: from a force-pushed ``base``, ``base..sha`` reaches into main's history.
+    for merge in _git(clone, "rev-list", "--merges", sha, f"^{base}", f"^{pre_merge}").split():
         if _git(clone, "merge-base", pre_merge, merge).strip() == fork:
             parent = _git(clone, "rev-parse", f"{merge}^1").strip()
             if parent == base:
@@ -690,8 +697,8 @@ def compliance(
     """Fix size and how much of the fix survives, for an acted-on comment."""
     if comment.link is None or not comment.link.acted_on:
         return None
-    inline = comment.feedback.kind == "inline" and comment.feedback.path
-    paths = [comment.feedback.path] if inline else round_.pr_files
+    own = comment.feedback.path
+    paths = [own] if comment.feedback.kind == "inline" and own else round_.pr_files
     fix_lines, added = 0, defaultdict(list)
     for sha in comment.link.commits:
         base = round_.step_base(sha)
@@ -699,13 +706,10 @@ def compliance(
             a, r, _ = line.split("\t", 2)
             if a != "-":
                 fix_lines += int(a) + int(r)
-        diff = _git(clone, "diff", base, sha, "--", *paths)
-        path = ""
-        for line in diff.splitlines():
-            if match := _DIFF_FILE.match(line):
-                path = match.group(2)
-            elif line.startswith("+") and not line.startswith("+++") and len(line[1:].strip()) >= KEPT_LINE_MIN_CHARS:
-                added[path].append(line[1:].strip())
+        for path in sorted(_step_files(clone, round_, sha, paths)):  # one file at a time: no header parsing
+            for line in _git(clone, "diff", base, sha, "--", path).splitlines():
+                if line.startswith("+") and not line.startswith("+++") and len(line[1:].strip()) >= KEPT_LINE_MIN_CHARS:
+                    added[path].append(line[1:].strip())
     return Compliance(
         fix_lines=fix_lines,
         kept_at_merge=_kept_share(clone, merge_sha, added),

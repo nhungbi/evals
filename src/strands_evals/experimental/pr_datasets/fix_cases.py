@@ -38,7 +38,7 @@ from .environment import (
     ensure_commit,
     export_tree,
     patch_paths,
-    pre_merge_sha,
+    pr_start_sha,
     spec_for,
     write_contexts,
 )
@@ -221,14 +221,18 @@ def split_diff(clone: Path, start_sha: str, end_sha: str, package_dir: str) -> t
     scope = [] if package_dir == "." else [package_dir]
     changed = [
         p
-        for p in _git(clone, "diff", "--name-only", "-z", "--no-renames", start_sha, end_sha, "--", *scope).split("\0")
+        for p in _git(
+            clone, "--literal-pathspecs", "diff", "--name-only", "-z", "--no-renames", start_sha, end_sha, "--", *scope
+        ).split("\0")
         if p
     ]
     tests = [p for p in changed if is_test_path(p)]
     sources = [p for p in changed if not is_test_path(p)]
 
     def diff(paths: list[str]) -> str:
-        return _git(clone, "diff", "--binary", "--no-renames", start_sha, end_sha, "--", *paths) if paths else ""
+        # Literal pathspecs: a name such as ``src/[t]ests/x.py`` would otherwise also match ``src/tests/x.py``.
+        args = ("--literal-pathspecs", "diff", "--binary", "--no-renames", start_sha, end_sha, "--", *paths)
+        return _git(clone, *args) if paths else ""
 
     return diff(sources), diff(tests), tests
 
@@ -295,7 +299,8 @@ def run_tests(
     if result.returncode == _APPLY_FAILED or _JUNIT_MARKER not in result.stdout:
         logger.warning("tag=<%s>, exit=<%d> | no test report", spec.base_tag, result.returncode)
         return None
-    report = result.stdout.split(_JUNIT_MARKER, 1)[1].strip()
+    # The last marker is the one echoed after pytest exits; a test may print the marker too.
+    report = result.stdout.rsplit(_JUNIT_MARKER, 1)[1].strip()
     try:
         return parse_junit(report)
     except ET.ParseError:
@@ -306,8 +311,15 @@ def run_tests(
 def classify_tests(before: dict[str, str], after_runs: list[dict[str, str]]) -> tuple[list[str], list[str]]:
     """(fail-to-pass, pass-to-pass); a test must pass in every run after the fix, so flaky tests drop out."""
     stable = set.intersection(*(set(t for t, o in run.items() if o == "passed") for run in after_runs))
+    # A module skipped as a whole (importorskip, pytestmark) reports one ``::<module>`` entry and no tests.
+    skipped = [t.removeprefix("::") for t, o in before.items() if t.startswith("::") and o == "skipped"]
+
+    def missing_before(test: str) -> bool:
+        classname = test.split("::", 1)[0]
+        return test not in before and not any(classname == m or classname.startswith(f"{m}.") for m in skipped)
+
     # Missing before counts as failing: a test module that doesn't import before the fix reports nothing.
-    fail_to_pass = sorted(t for t in stable if before.get(t) in (None, "failed", "error"))
+    fail_to_pass = sorted(t for t in stable if before.get(t) in ("failed", "error") or missing_before(t))
     pass_to_pass = sorted(t for t in stable if before.get(t) == "passed")
     return fail_to_pass, pass_to_pass
 
@@ -377,7 +389,9 @@ def build_fix_case(
         return _skip(record, "no merge commit")
     clone = ensure_clone(record.repo, clones)
     ensure_commit(clone, record.merge_commit_sha)
-    start = pre_merge_sha(clone, record.merge_commit_sha)
+    start = pr_start_sha(clone, record)
+    if start is None:
+        return _skip(record, "the merge commit's diff misses files the PR changed (a rebase merge)")
     out = work / record.repo.replace("/", "__") / f"pr-{record.number}"
     tree = out / "base" / "repo"
     if not tree.exists():
@@ -385,7 +399,10 @@ def build_fix_case(
     spec = spec_for(clone, record.repo, start, tree)
     source_patch, test_patch, changed_tests = split_diff(clone, start, record.merge_commit_sha, spec.package_dir)
     if not source_patch or not test_patch:
-        return _skip(record, "needs both a source change and a test change")
+        # Changes outside the package (harness-sdk's shared/model-info.json, copied in at env create) are out of scope.
+        outside = spec.package_dir != "." and any(not p.startswith(f"{spec.package_dir}/") for p in record.files)
+        note = f" in {spec.package_dir}/ (it also changes files outside it)" if outside else ""
+        return _skip(record, f"needs both a source change and a test change{note}")
     test_files = [p for p in changed_tests if is_test_module(p) and _exists_after(clone, record.merge_commit_sha, p)]
     if not test_files:
         return _skip(record, "test patch touches no test module")

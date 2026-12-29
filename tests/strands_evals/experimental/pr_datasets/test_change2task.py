@@ -379,15 +379,96 @@ def test_new_or_deleted_files_without_hunks_put_a_pr_outside_l2():
         assert c2t.eligible_groups(edit + extra)[1] == "pure file additions/deletions are outside Level 2"
 
 
-def test_relocate_and_package_dir_at(moved_clone):
+def test_package_dir_at(moved_clone):
     clone, merge = moved_clone
     assert c2t.package_dir_at(clone, merge) == "."
-    patch = (
-        "diff --git a/src/a.py b/src/b.py\nrename from src/a.py\nrename to src/b.py\n--- a/src/a.py\n+++ b/src/b.py\n"
+
+
+def test_a_pre_move_pr_maps_only_the_moved_paths_with_git_written_headers(tmp_path, monkeypatch):
+    """Quoted (non-ASCII) paths, a removed line that looks like a header, a deleted file, and a root file
+    the move left in place."""
+    clone, merge = _pr_clone(
+        tmp_path,
+        {
+            "src/a.py": MERGED,
+            "src/é.sql": "x = 2\n",
+            "tests/test_a.py": TESTS,
+            "Makefile": "loud:\n\ttrue\n",
+        },
+        start={"src/é.sql": "-- a/b note\nx = 1\n", "src/old.py": "OLD = 1\n", "Makefile": "all:\n\ttrue\n"},
+        delete=["src/old.py"],
     )
-    assert c2t._relocate(patch, "strands-py") == (
-        "diff --git a/strands-py/src/a.py b/strands-py/src/b.py\nrename from strands-py/src/a.py\n"
-        "rename to strands-py/src/b.py\n--- a/strands-py/src/a.py\n+++ b/strands-py/src/b.py\n"
+    (clone / "strands-py").mkdir()
+    for name in ("src", "tests", "pyproject.toml"):
+        _git(clone, "mv", name, f"strands-py/{name}")
+    _git(clone, "commit", "-q", "-m", "monorepo")
+    monkeypatch.setattr(c2t, "ensure_clone", lambda repo, clones: clone)
+    seen = []
+    monkeypatch.setattr(c2t, "_check", lambda inputs, candidate, repeats: seen.append(candidate) or "rejected")
+
+    c2t.build_change2task_case(
+        _record(merge), "s", "issue", tmp_path / "c", tmp_path / "w", None, modern_sha=_git(clone, "rev-parse", "HEAD")
+    )
+
+    assert seen and seen[0].level == "patch-reversal", "L1 reverse-applies every mapped file"
+    assert sorted(seen[0].changed_files) == ["strands-py/src/a.py", "strands-py/src/old.py", "strands-py/src/é.sql"]
+    assert "+-- a/b note" in seen[0].task_patch, "the hunk line is content, not a header"
+
+
+def test_rename_detection_does_not_hide_a_deleted_protected_file(tmp_path):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "app.py").write_text("VALUE = 1\n")
+    (tree / "uv.lock").write_text("".join(f"package-{i} = 1\n" for i in range(20)))
+
+    def make(repo: Path) -> None:
+        (repo / "uv.lock").rename(repo / "notes.txt")
+        (repo / "app.py").write_text("VALUE = 2\n")
+
+    candidate = c2t._make_candidate(tree, "agent-reconstruction", make)
+    assert not isinstance(candidate, str)
+    assert c2t.forbidden_paths(candidate.changed_files, ["**"]) == ["uv.lock"]
+    assert "rename from" not in candidate.task_patch
+
+
+def test_a_modern_base_without_the_pr_is_skipped(tmp_path, monkeypatch):
+    clone, merge = _pr_clone(tmp_path, {"src/a.py": MERGED, "tests/test_a.py": TESTS})
+    monkeypatch.setattr(c2t, "ensure_clone", lambda repo, clones: clone)
+    monkeypatch.setattr(c2t, "_check", lambda inputs, candidate, repeats: pytest.fail("no level should run"))
+    # A side branch with the same code but not the PR's commits, so L1 alone would still reverse-apply.
+    _git(clone, "checkout", "-q", "-b", "side", f"{merge}^1")
+    (clone / "src" / "a.py").write_text(MERGED)
+    (clone / "tests" / "test_a.py").write_text(TESTS)
+    _git(clone, "commit", "-q", "-am", "same change, other history")
+    side = _git(clone, "rev-parse", "HEAD")
+
+    assert (
+        c2t.build_change2task_case(_record(merge), "s", "issue", tmp_path / "c", tmp_path / "w", None, modern_sha=side)
+        is None
+    )
+
+
+def test_a_pr_whose_test_change_adds_no_test_function_is_skipped(tmp_path, monkeypatch):
+    helper_only = "def test_plain():\n    pass\n\n\ndef helper():\n    pass\n"
+    clone, merge = _pr_clone(tmp_path, {"src/a.py": MERGED, "tests/test_a.py": helper_only})
+    monkeypatch.setattr(c2t, "ensure_clone", lambda repo, clones: clone)
+    monkeypatch.setattr(c2t, "_check", lambda inputs, candidate, repeats: pytest.fail("no level should run"))
+
+    assert (
+        c2t.build_change2task_case(_record(merge), "s", "issue", tmp_path / "c", tmp_path / "w", None, modern_sha=merge)
+        is None
+    )
+
+
+def test_a_source_path_that_looks_like_a_test_is_skipped_up_front(tmp_path, monkeypatch):
+    changes = {"src/a.py": MERGED, "src/stores/test_store/store.py": "X = 1\n", "tests/test_a.py": TESTS}
+    clone, merge = _pr_clone(tmp_path, changes)
+    monkeypatch.setattr(c2t, "ensure_clone", lambda repo, clones: clone)
+    monkeypatch.setattr(c2t, "_check", lambda inputs, candidate, repeats: pytest.fail("no level should run"))
+
+    assert (
+        c2t.build_change2task_case(_record(merge), "s", "issue", tmp_path / "c", tmp_path / "w", None, modern_sha=merge)
+        is None
     )
 
 
@@ -526,20 +607,26 @@ def test_a_newer_modern_base_gets_its_own_tree(moved_clone, tmp_path, monkeypatc
     assert (out / f"modern-{head[:12]}" / "src" / "a.py").read_text() == MODERN, "not the first run's tree"
 
 
-def _pr_clone(tmp_path, files_at_pr):
+def _pr_clone(tmp_path, files_at_pr, start=None, delete=()):
     repo = tmp_path / "clone"
-    (repo / "src").mkdir(parents=True)
-    (repo / "tests").mkdir()
+    repo.mkdir(parents=True)
     _git(tmp_path, "init", "-q", "-b", "main", str(repo))
-    (repo / "pyproject.toml").write_text("[project]\nname='x'\n")
-    (repo / "src" / "a.py").write_text(START)
-    (repo / "tests" / "test_a.py").write_text("def test_plain():\n    pass\n")
+    base = {
+        "pyproject.toml": "[project]\nname='x'\n",
+        "src/a.py": START,
+        "tests/test_a.py": "def test_plain():\n    pass\n",
+    }
+    for path, text in {**base, **(start or {})}.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text)
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "start")
     _git(repo, "checkout", "-q", "-b", "pr")
     for path, text in files_at_pr.items():
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
         (repo / path).write_text(text)
+    for path in delete:
+        (repo / path).unlink()
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "feat")
     _git(repo, "checkout", "-q", "main")
@@ -589,3 +676,32 @@ def test_target_count_compares_test_functions_with_ast(tmp_path):
     count = c2t._tests_touched(clone, merge, changed, ["tests/test_a.py"])
 
     assert count == 3, "test_b changed, test_new is new, TestY.test_m changed; a helper and a comment don't count"
+
+
+def test_a_rebase_merged_pr_is_skipped(moved_clone, tmp_path, monkeypatch):
+    clone, merge = moved_clone
+    monkeypatch.setattr(c2t, "ensure_clone", lambda repo, clones: clone)
+    record = _record(merge)
+    record.files = [*record.files, "src/elsewhere.py"]  # the merge's first-parent diff misses a file the PR changed
+
+    assert (
+        c2t.build_change2task_case(record, "s", "issue", tmp_path / "c", tmp_path / "w", None, modern_sha=merge) is None
+    )
+
+
+def test_tags_also_read_the_graded_modern_test_modules(moved_clone, tmp_path, monkeypatch):
+    clone, merge = moved_clone
+    monkeypatch.setattr(c2t, "ensure_clone", lambda repo, clones: clone)
+    task, healthy = _junit(test_loud="failed", test_plain="passed"), _junit(test_loud="passed", test_plain="passed")
+    seen = []
+    real = c2t.tag_case
+    monkeypatch.setattr(
+        c2t, "tag_case", lambda statement, tests, interfaces: seen.append(tests) or real(statement, tests, interfaces)
+    )
+
+    case = c2t.build_change2task_case(
+        _record(merge), "Loud", "issue", tmp_path / "c", tmp_path / "w",
+        FakeRuntime([task, task, healthy, healthy, healthy, healthy]), modern_sha=_git(clone, "rev-parse", "HEAD"),
+    )  # fmt: skip
+
+    assert case is not None and case.test_patch in seen[0], "today's names are matched against today's tests too"

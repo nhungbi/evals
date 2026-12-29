@@ -1,6 +1,14 @@
 """Build coding and code review datasets from merged strands-agents PRs. See plan.md."""
 
-from .address_review import AddressCase, AgentResponse, build_address_cases, grade_address, push_back_cases
+from .address_review import (
+    AddressCase,
+    AddressGrade,
+    AgentResponse,
+    build_address_cases,
+    derive_checklist,
+    grade_address,
+    push_back_cases,
+)
 from .change2task import ChangeProfile, ReconstructionRequest, build_change2task_case, modern_base
 from .environment import (
     DENIED_HOSTS,
@@ -9,8 +17,9 @@ from .environment import (
     EnvironmentSpec,
     check_environment,
 )
-from .fix_cases import FixCase, FixGrade, build_fix_case, check_case, grade_fix
+from .fix_cases import FixCase, FixGrade, build_fix_case, check_case, grade_fix, judge_fix_case
 from .github import GitHubClient, GitHubError
+from .judges import llm_judge
 from .miner import mine_merged_prs
 from .records import (
     Author,
@@ -22,11 +31,24 @@ from .records import (
     Review,
     ReviewComment,
 )
-from .reports import address_report, by_split, fix_report, online_report, review_report
+from .reports import (
+    AddressReport,
+    FixReport,
+    OnlineReport,
+    ReviewReport,
+    address_report,
+    by_split,
+    fix_report,
+    online_report,
+    review_report,
+)
 from .review_cases import (
     CommentJudge,
     GeneratedComment,
+    Grade,
     ReviewCase,
+    StructuredCall,
+    agent_call,
     build_review_cases,
     check_judge,
     derive_issues,
@@ -39,6 +61,8 @@ from .tagger import classify_author, tag_records
 
 __all__ = [
     "AddressCase",
+    "AddressGrade",
+    "AddressReport",
     "AgentResponse",
     "Author",
     "AuthorType",
@@ -52,22 +76,28 @@ __all__ = [
     "EnvironmentSpec",
     "FixCase",
     "FixGrade",
+    "FixReport",
     "GeneratedComment",
     "GitHubClient",
     "GitHubError",
+    "Grade",
     "IssueComment",
     "Labelers",
     "LinkedIssue",
     "MemorizationCheck",
+    "OnlineReport",
     "PullRequestRecord",
     "ReconstructionRequest",
     "Review",
     "ReviewCase",
     "ReviewComment",
     "ReviewLabels",
+    "ReviewReport",
     "ReviewRound",
     "SplitDecision",
+    "StructuredCall",
     "address_report",
+    "agent_call",
     "assign_splits",
     "build_address_cases",
     "build_change2task_case",
@@ -80,12 +110,15 @@ __all__ = [
     "check_judge",
     "check_memorization",
     "classify_author",
+    "derive_checklist",
     "derive_issues",
     "fix_report",
     "grade_address",
     "grade_fix",
     "grade_review",
+    "judge_fix_case",
     "label_record",
+    "llm_judge",
     "load_records",
     "mine_merged_prs",
     "modern_base",

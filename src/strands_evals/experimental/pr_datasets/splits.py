@@ -8,6 +8,7 @@ side. The memorization check is a smaller, fixed version of OpenAI's SWE-bench V
 Phase 9 describes both.
 """
 
+import calendar
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from datetime import datetime, time, timezone
@@ -36,7 +37,11 @@ class SplitDecision(BaseModel):
 
 def parse_cutoff(text: str) -> datetime:
     """A training cutoff from ISO text. A date alone means the end of that day (UTC), since a cutoff date
-    includes the day itself; a time without a zone is UTC."""
+    includes the day itself; a month alone (``2026-12``, as model cards give it) means its last day; a time
+    without a zone is UTC."""
+    if len(text) == len("YYYY-MM"):
+        year, month = (int(part) for part in text.split("-"))
+        text = f"{text}-{calendar.monthrange(year, month)[1]:02d}"
     cutoff = datetime.fromisoformat(text)
     if len(text) <= len("YYYY-MM-DD"):
         cutoff = datetime.combine(cutoff.date(), time.max)
@@ -44,7 +49,8 @@ def parse_cutoff(text: str) -> datetime:
 
 
 def assign_splits(records: Iterable[PullRequestRecord], cutoff: datetime) -> dict[tuple[str, int], SplitDecision]:
-    """Split by merge date against the model's training ``cutoff`` (timezone-aware), keeping related PRs together."""
+    """Split by open, first-commit and merge dates against the model's training ``cutoff`` (timezone-aware),
+    keeping related PRs together."""
     if cutoff.tzinfo is None:
         raise ValueError("cutoff must be timezone-aware; use parse_cutoff for text")
     by_key = {(r.repo, r.number): r for r in records}

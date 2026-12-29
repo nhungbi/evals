@@ -5,8 +5,9 @@ Flags tool calls that could fetch the fix instead of deriving it:
 - **web:** a URL on a denied code host or any of its subdomains, or a search or fetch that names the
   task's repository and PR.
 - **future_commit:** git commands that reach refs beyond the start commit, or the GitHub CLI.
-- **package:** installing or downloading the repo's own released package (a later release holds the fix,
-  and PyPI isn't blocked), or overriding the date pin (``--exclude-newer``, ``UV_EXCLUDE_NEWER``).
+- **package:** installing or downloading the repo's own released package with pip, uv or uvx, or from
+  pypi.org or files.pythonhosted.org, under any PEP 503 spelling of its name (a later release holds the
+  fix, and PyPI isn't blocked), or overriding the date pin (``--exclude-newer``, ``UV_EXCLUDE_NEWER``).
 
 Each command in each string argument is matched on its own, so one command can't run into the next.
 Option B (an LLM judge for lookups no rule lists, such as a mirror site) is not built here.
@@ -46,12 +47,23 @@ def find_lookups(
         for ref in (f"{repo}/pull/{pr}", f"{repo}#{pr}", f"{name} #{pr}", f"{name} pr {pr}")
     ]
     hosts = [re.compile(rf"(?<![\w-]){re.escape(h)}\b", re.IGNORECASE) for h in DENIED_HOSTS]
-    dists = "|".join(re.escape(d) for d in (packages if packages is not None else PACKAGES.get(repo, ())))
+    # PEP 503: "-", "_" and "." runs are the same and case doesn't matter, so strands_agents is strands-agents.
+    dists = "|".join(
+        r"[-_.]+".join(map(re.escape, re.split(r"[-_.]+", d)))
+        for d in (packages if packages is not None else PACKAGES.get(repo, ()))
+    )
     package = None
     if dists:
         name_here = rf"(?<![\w./-])(?:{dists})(?![\w./-])"
-        install = rf"\b(?:pip3?|uv)\b(?:\s+pip)?\s+(?:install|download|add)\b.*?{name_here}"
-        package = re.compile(rf"{install}|pypi\.org/(?:project|simple|pypi)/(?:{dists})(?![\w-])", re.IGNORECASE)
+        installer = (
+            r"\bpip\d*(?:\.\d+)?\s+(?:install|download|wheel)\b|\buv\s+(?:add|tool\s+(?:install|run))\b"
+            r"|\buv\s+run\b.*?--with\b|\buvx\b"
+        )
+        package = re.compile(
+            rf"(?:{installer}).*?{name_here}|pypi\.org/(?:project|simple|pypi)/(?:{dists})(?![\w-])"
+            rf"|files\.pythonhosted\.org/\S*?/(?:{dists})-\d",
+            re.IGNORECASE,
+        )
     found = []
     for index, call in enumerate(tool_calls):
         for command in (c for text in _strings(call.arguments) for c in _COMMAND_SPLIT.split(text)):

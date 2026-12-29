@@ -174,8 +174,9 @@ def test_protected_paths_cover_test_config_renames_and_odd_names(tmp_path):
 class FakeRuntime:
     """Returns JUnit reports in order, one per run; ``None`` means the run printed no report."""
 
-    def __init__(self, reports):
+    def __init__(self, reports, returncode=1):
         self.reports = list(reports)
+        self.returncode = returncode
         self.runs = []
         self.built = []
 
@@ -189,7 +190,7 @@ class FakeRuntime:
         )
         report = self.reports.pop(0)
         stdout = "" if report is None else f"log\n{fc._JUNIT_MARKER}\n{report}"
-        return subprocess.CompletedProcess([], 1, stdout=stdout, stderr="")
+        return subprocess.CompletedProcess([], self.returncode, stdout=stdout, stderr="")
 
 
 def _case(**overrides):
@@ -269,9 +270,10 @@ def test_test_set_eligibility():
     assert not _case(judge_verdicts=ok, tags=["B2", "B2-private"]).test_set_eligible
     assert not _case(judge_verdicts=ok, tags=["port"]).test_set_eligible
     assert not _case(judge_verdicts=ok, pr_author_type=AuthorType.STRANDLY).test_set_eligible
+    assert not _case(judge_verdicts=ok, tags=["leftover-hint"]).test_set_eligible
     assert _case(judge_verdicts=ok, tags=["B2", "B3"]).test_set_eligible
     assert fc.case_id("o/r", 5) == fc.case_id("o/r", 5) != fc.case_id("o/r", 6)
-    assert fc.case_id("o/r", 5).startswith("task_") and "5" not in fc.case_id("o/r", 5)[5:6]
+    assert fc.case_id("o/r", 5).startswith("task_")
 
 
 @pytest.fixture
@@ -298,6 +300,7 @@ def pr_clone(tmp_path):
 def test_build_fix_case_validates_and_hides_changed_tests(pr_clone, tmp_path, monkeypatch):
     monkeypatch.setattr(fc, "ensure_clone", lambda repo, clones: pr_clone)
     record = _record(merge_sha=_git(pr_clone, "rev-parse", "HEAD"))
+    record.files = ["src/a.py", "tests/test_a.py"]
     before = _junit(old="passed", new="failed")
     after = _junit(old="passed", new="passed")
     runtime = FakeRuntime([before, after, after, after])
@@ -410,3 +413,86 @@ def test_startup_hooks_are_protected_from_the_agent_patch():
         f"diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1 @@\n+x\n" for p in names
     )
     assert fc._protected_paths(patch) == ["src/fake.pth", "src/sitecustomize.py", "src/usercustomize.py"]
+
+
+def test_classify_tests_does_not_count_tests_in_a_module_skipped_before():
+    """A module-level ``importorskip`` or ``pytestmark`` skip reports one ``::<module>`` entry and no tests."""
+    before = {"::tests.test_skip": "skipped", "tests.test_other::old": "failed"}
+    after = [
+        {
+            "tests.test_skip::new": "passed",
+            "tests.test_skip.TestX::new": "passed",
+            "tests.test_skip2::new": "passed",
+            "tests.test_other::old": "passed",
+        }
+    ] * 3
+
+    assert fc.classify_tests(before, after) == (["tests.test_other::old", "tests.test_skip2::new"], [])
+
+
+def test_run_tests_reads_the_last_marker_and_gives_none_without_a_usable_report(tmp_path):
+    def run(runtime):
+        return fc.run_tests(runtime, _spec("."), tmp_path, ["tests/test_a.py"], [])
+
+    report = _junit(a="passed")
+    printed = f"a test printed {fc._JUNIT_MARKER}\n{fc._JUNIT_MARKER}\n{report}"
+    assert run(FakeRuntime([printed])) == {"tests.test_a::a": "passed"}
+    assert run(FakeRuntime([report], returncode=97)) is None, "a patch didn't apply, even with a report"
+    assert run(FakeRuntime(["<testsuites><testsuite>"])) is None, "not valid junit xml"
+
+
+def test_split_diff_keeps_binary_files_and_reads_paths_literally(tmp_path):
+    repo = tmp_path / "r"
+    (repo / "src" / "[t]ests").mkdir(parents=True)
+    (repo / "src" / "tests").mkdir()
+    _git(tmp_path, "init", "-q", str(repo))
+    for name, text in (("src/[t]ests/x.py", "1\n"), ("src/tests/x.py", "1\n")):
+        (repo / name).write_text(text)
+    (repo / "src" / "logo.png").write_bytes(b"\x89PNG\0\1")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "a")
+    start = _git(repo, "rev-parse", "HEAD")
+    for name in ("src/[t]ests/x.py", "src/tests/x.py"):
+        (repo / name).write_text("2\n")
+    (repo / "src" / "logo.png").write_bytes(b"\x89PNG\0\2")
+    _git(repo, "commit", "-q", "-am", "b")
+
+    source, tests, test_paths = fc.split_diff(repo, start, "HEAD", ".")
+
+    assert test_paths == ["src/tests/x.py"]
+    assert "b/src/[t]ests/x.py" in source and "b/src/tests/x.py" not in source, "a glob name matches only itself"
+    assert "GIT binary patch" in source and "logo.png" not in tests
+
+
+def test_build_fix_case_skips_when_the_merge_commit_misses_pr_files(pr_clone, tmp_path, monkeypatch):
+    """After a rebase merge the merge commit is only the PR's last commit, so its diff misses earlier files."""
+    monkeypatch.setattr(fc, "ensure_clone", lambda repo, clones: pr_clone)
+    record = _record(merge_sha=_git(pr_clone, "rev-parse", "HEAD"))
+    record.files = ["src/a.py", "tests/test_a.py", "src/b.py"]
+    runtime = FakeRuntime([])
+
+    assert fc.build_fix_case(record, tmp_path / "c", tmp_path / "w", runtime) is None
+    assert runtime.built == []
+
+
+def test_build_fix_case_says_when_the_source_change_is_outside_the_package(tmp_path, monkeypatch, caplog):
+    repo = tmp_path / "clone"
+    (repo / "strands-py" / "tests").mkdir(parents=True)
+    (repo / "shared").mkdir()
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / "strands-py" / "pyproject.toml").write_text("[project]\nname='x'\n")
+    (repo / "strands-py" / "tests" / "test_m.py").write_text("old\n")
+    (repo / "shared" / "model-info.json").write_text("{}\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "start")
+    (repo / "strands-py" / "tests" / "test_m.py").write_text("new\n")
+    (repo / "shared" / "model-info.json").write_text('{"m": 1}\n')
+    _git(repo, "commit", "-q", "-am", "fix")
+    monkeypatch.setattr(fc, "ensure_clone", lambda r, clones: repo)
+    record = _record(repo="strands-agents/harness-sdk", merge_sha=_git(repo, "rev-parse", "HEAD"))
+    record.files = ["shared/model-info.json", "strands-py/tests/test_m.py"]
+
+    with caplog.at_level("INFO", logger=fc.__name__):
+        assert fc.build_fix_case(record, tmp_path / "c", tmp_path / "w", FakeRuntime([])) is None
+
+    assert "in strands-py/ (it also changes files outside it)" in caplog.text

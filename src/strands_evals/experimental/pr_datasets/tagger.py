@@ -23,7 +23,13 @@ account posted was a Strandly review or reply, so its messages count as Strandly
 they start with one of these.
 """
 
-_PR_REFERENCE = re.compile(r"(?<![\w/&])#(\d+)\b|github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b", re.IGNORECASE)
+_PR_REFERENCE = re.compile(
+    r"(?<![\w/&])#(\d+)\b"
+    r"|(?<![\w./-])([\w.-]+/[\w.-]+)#(\d+)\b"
+    r"|github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/(\d+)\b",
+    re.IGNORECASE,
+)
+"""``#N``, ``owner/repo#N`` or a ``/pull/N`` or ``/issues/N`` URL (GitHub redirects an issue URL to the PR)."""
 _MERGE_NOTE = re.compile(r"\bmerg(?:e|es|ed|ing)\b\W+main\b[^#\n]*$", re.IGNORECASE)
 """A line that so far reads like "merges `main` again after": a PR it then names only landed on main first."""
 
@@ -45,9 +51,8 @@ def tag_records(records: list[PullRequestRecord]) -> None:
     """Set ``Author.type`` everywhere and fill ``related_prs``, in place."""
     for record in records:
         # The body rule splits github-actions[bot] comments; a PR it opens is a workflow's, not Strandly's.
-        record.author.type = classify_author(record.author.login)
-        if record.author.type == AuthorType.STRANDLY and record.author.login == ACTIONS_BOT:
-            record.author.type = AuthorType.OTHER_BOT
+        login = record.author.login
+        record.author.type = AuthorType.OTHER_BOT if login == ACTIONS_BOT else classify_author(login)
         for review in record.reviews:
             _tag(review.author, review.body)
         for comment in record.review_comments:
@@ -62,9 +67,9 @@ def _tag(author: Author, body: str) -> None:
 
 
 def _link_related(records: list[PullRequestRecord]) -> None:
-    """PRs are related when they close the same issue, or one references the other by number or URL and the
-    two change a file in common. The shared file keeps a PR that only lists others (a changelog, a list of
-    earlier workflow changes) from chaining unrelated PRs together (Kiro's rule)."""
+    """PRs are related when they close the same issue, or one references the other (``#N``, ``owner/repo#N``
+    or a URL, outside code) and the two change a file in common. The shared file keeps a PR that only lists
+    others (a changelog, a list of earlier workflow changes) from chaining unrelated PRs together (Kiro's rule)."""
     related: dict[tuple[str, int], set[int]] = defaultdict(set)
 
     by_issue: dict[tuple[str, int], list[PullRequestRecord]] = defaultdict(list)
@@ -91,14 +96,23 @@ def _link_related(records: list[PullRequestRecord]) -> None:
 
 
 def _mentions(record: PullRequestRecord) -> set[int]:
-    """Same-repo PRs the title or description names, except in a merge-from-main note ("merges main after #N")."""
+    """Same-repo PRs the title or description names, except in a merge-from-main note ("merges main after #N")
+    and in code (a fenced block or an inline span), where GitHub doesn't link them and ``#222`` may be a colour."""
     found = set()
+    in_fence = False
     for line in f"{record.title}\n{record.body}".splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
         for match in _PR_REFERENCE.finditer(line):
-            short, other_repo, number = match.groups()
-            if not short and other_repo.lower() != record.repo.lower():
+            short, short_repo, short_repo_number, url_repo, url_number = match.groups()
+            other_repo = short_repo or url_repo
+            if other_repo and other_repo.lower() != record.repo.lower():
                 continue
-            if _MERGE_NOTE.search(line[: match.start()]):
+            before = line[: match.start()]
+            if before.count("`") % 2 or _MERGE_NOTE.search(before):
                 continue
-            found.add(int(short or number))
+            found.add(int(short or short_repo_number or url_number))
     return found

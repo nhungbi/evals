@@ -45,7 +45,7 @@ from .environment import (
     export_tree,
     freeze,
     patch_paths,
-    pre_merge_sha,
+    pr_start_sha,
     spec_for,
 )
 from .fix_cases import (
@@ -604,7 +604,14 @@ def build_change2task_case(
     ensure_commit(clone, record.merge_commit_sha)
     modern = modern_sha or modern_base(clone)
     ensure_commit(clone, modern)
-    pre = pre_merge_sha(clone, record.merge_commit_sha)
+    if subprocess.run(
+        ["git", "-C", str(clone), "merge-base", "--is-ancestor", record.merge_commit_sha, modern]
+    ).returncode:
+        # As the released ``case_from_commit``: there is nothing to undo on a base without the PR.
+        return _skip(record, f"the modern base {modern[:12]} doesn't contain the PR's merge commit")
+    pre = pr_start_sha(clone, record)
+    if pre is None:
+        return _skip(record, "the merge commit's first parent isn't main before the PR (a rebase merge?)")
     out = work / record.repo.replace("/", "__") / f"pr-{record.number}-c2t"
     modern_tree = out / f"modern-{modern[:12]}"  # by SHA, so a run on a newer base doesn't reuse an old tree
     if not modern_tree.exists():
@@ -618,19 +625,32 @@ def build_change2task_case(
     source_patch, history_tests, changed_tests = split_diff(clone, pre, record.merge_commit_sha, old_dir)
     # The released ``case_from_commit`` leaves docs out of the change to undo.
     source_patch = _without_paths(source_patch, lambda path: path.lower().endswith(DOC_SUFFIXES))
+    where = "" if old_dir == package_dir else f"{package_dir}/"
+    if where:
+        # The repo became a monorepo after the PR (harness-sdk's strands-py/): diff again under the package,
+        # with only the paths the move put there, and let git write the (quoted) headers.
+        moves = _moves_into(clone, pre, modern, package_dir)
+        if moves is None:
+            return _skip(record, f"no commit between the PR and the modern base adds {package_dir}/pyproject.toml")
+
+        def moved(patch: str, merge: str = record.merge_commit_sha) -> str:
+            paths = [p for p in patch_paths(patch) if moves(p)]
+            prefixes = (f"--src-prefix=a/{where}", f"--dst-prefix=b/{where}")
+            args = ("diff", "--binary", "--no-renames", *prefixes, pre, merge, "--", *paths)
+            return _git(clone, "--literal-pathspecs", *args) if paths else ""
+
+        source_patch, history_tests = moved(source_patch), moved(history_tests)
+        changed_tests = [p for p in changed_tests if moves(p)]
     source_targets = _tests_touched(
         clone, pre, record.merge_commit_sha, [p for p in changed_tests if is_test_module(p)]
     )
-    if old_dir != package_dir:
-        # The repo became a monorepo after the PR (harness-sdk's strands-py/): map root paths into the package.
-        source_patch, history_tests = _relocate(source_patch, package_dir), _relocate(history_tests, package_dir)
-        changed_tests = [f"{package_dir}/{p}" for p in changed_tests]
+    changed_tests = [where + p for p in changed_tests]
     if not source_patch or not history_tests:
         return _skip(record, "needs both a source change and a test change")
     if not source_targets:
         return _skip(record, "the PR's test change adds or changes no test function")
     allowed = ["**"] if package_dir == "." else [f"{package_dir}/*"]
-    if bad := forbidden_paths([f.path for f in parse_patch(source_patch)], allowed):
+    if bad := forbidden_paths(patch_paths(source_patch), allowed):  # git reads quoted (non-ASCII) names
         # As the released code does: a change that touches these can never be undone within scope.
         return _skip(record, f"the PR's source change touches paths a task patch may not change: {bad}")
     test_files = [p for p in changed_tests if is_test_module(p) and (modern_tree / p).is_file()]
@@ -709,14 +729,15 @@ def _make_candidate(modern_tree: Path, level: Construction, make: Callable[[Path
         if error := make(repo):
             return error
         _git(repo, "add", "-A")
-        task_patch = _git(repo, "diff", "--cached", "--binary")
+        # No rename detection, so a deleted protected file is listed (and scoped) under its own name.
+        task_patch = _git(repo, "diff", "--cached", "--binary", "--no-renames")
         if not task_patch.strip():
             return "candidate patch is empty"
         problems = _qualification_problems(repo)
         if problems:
             return "; ".join(problems)
-        restore_patch = _git(repo, "diff", "--cached", "--binary", "-R")
-        changed = _git(repo, "diff", "--cached", "--name-only", "-z").split("\0")
+        restore_patch = _git(repo, "diff", "--cached", "--binary", "--no-renames", "-R")
+        changed = _git(repo, "diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")
     return _Candidate(
         level=level, task_patch=task_patch, restore_patch=restore_patch, changed_files=[c for c in changed if c]
     )
@@ -728,7 +749,7 @@ def _qualification_problems(repo: Path) -> list[str]:
     check = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--check"], capture_output=True, text=True)
     if check.returncode != 0:
         problems.append("git diff --check failed: " + (check.stdout + check.stderr)[-2000:])
-    for relative in _git(repo, "diff", "--cached", "--name-only", "-z").split("\0"):
+    for relative in _git(repo, "diff", "--cached", "--name-only", "--no-renames", "-z").split("\0"):
         path = repo / relative
         if not relative or not path.is_file():
             continue
@@ -850,7 +871,8 @@ def _finish(
     tree = inputs.out / case.construction / "base" / "repo"
     paths = [f.path for f in parse_patch(case.source_patch)]
     interfaces = tree_interfaces(tree, inputs.modern_tree, paths)
-    tags, hinted = tag_case(statement, inputs.history_tests, interfaces)
+    # Today's names (interfaces) can differ from the PR's; the graded modern test modules use today's.
+    tags, hinted = tag_case(statement, inputs.history_tests + "\n" + case.test_patch, interfaces)
     added = [
         i
         for i in tree_interfaces(tree, inputs.modern_tree, paths, new_only=True)
@@ -880,11 +902,26 @@ def package_dir_at(clone: Path, sha: str) -> str:
     return "."
 
 
-def _relocate(patch: str, prefix: str) -> str:
-    """Put every path in a git patch under ``prefix/``."""
-    patch = re.sub(r"^diff --git a/(.+) b/(.+)$", rf"diff --git a/{prefix}/\1 b/{prefix}/\2", patch, flags=re.MULTILINE)
-    patch = re.sub(r"^(--- a/|\+\+\+ b/)", rf"\g<1>{prefix}/", patch, flags=re.MULTILINE)
-    return re.sub(r"^((?:rename|copy) (?:from|to) )", rf"\g<1>{prefix}/", patch, flags=re.MULTILINE)
+def _moves_into(clone: Path, pre: str, modern: str, package_dir: str) -> Callable[[str], bool] | None:
+    """Which root paths the commit that moved the package into ``package_dir/`` put there, or None if no
+    commit after ``pre`` adds ``package_dir/pyproject.toml``.
+
+    A path moved if the move deleted it and added it under ``package_dir/``; files that stayed at the root
+    (README, CI) don't. A path the move commit didn't have (the PR deleted it) follows its top directory.
+    """
+    added = _git(
+        clone, "log", "--format=%H", "--diff-filter=A", f"{pre}..{modern}", "--", f"{package_dir}/pyproject.toml"
+    )
+    if not added.split():
+        return None
+    move = added.split()[-1]
+    status = _git(clone, "diff", "--no-renames", "--name-status", "-z", f"{move}^", move).split("\0")
+    changes = list(zip(status[::2], status[1::2], strict=False))  # -z output ends with a NUL
+    new = {p for s, p in changes if s == "A"}
+    moved = {p for s, p in changes if s == "D" and f"{package_dir}/{p}" in new}
+    had = set(_git(clone, "ls-tree", "-r", "-z", "--name-only", f"{move}^").split("\0"))
+    moved_dirs = {p.split("/", 1)[0] for p in moved if "/" in p}
+    return lambda path: path in moved or (path not in had and "/" in path and path.split("/", 1)[0] in moved_dirs)
 
 
 def _defined_at(clone: Path, sha: str, name: str) -> bool:

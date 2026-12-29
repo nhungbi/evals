@@ -42,6 +42,7 @@ from .review_cases import (
     producer_of,
     review_case_id,
     swap_symbol,
+    untrusted,
 )
 from .review_comments import LabeledComment, ReviewLabels, ReviewRound, rebased_base
 
@@ -202,7 +203,13 @@ def resolution_tests(
     reruns: int = RERUNS,
 ) -> FixCase | None:
     """The linked commits' tests as a fix case at the head, or None if they don't run or nothing fails before."""
-    paths = re.findall(r"^diff --git a/\S+ b/(\S+)$", test_patch, flags=re.MULTILINE)
+    # Not a module the linked commits delete: after the test patch there is nothing to run.
+    parts = re.split(r"(?m)^(?=diff --git )", test_patch)
+    paths = [
+        m.group(1)
+        for part in parts
+        if (m := re.match(r"diff --git a/\S+ b/(\S+)\n", part)) and not re.search(r"(?m)^deleted file mode", part)
+    ]
     modules = [p for p in paths if is_test_module(p) and _exists(clone, case.head_sha, p, test_patch)]
     if not modules:
         return None
@@ -350,7 +357,10 @@ def judge_questions(requirements: Sequence[Requirement]) -> dict[str, Question]:
     and one named ``destructive`` would replace that question), plus ``destructive``."""
     questions: dict[str, Question] = {
         f"req{n}": {
-            "question": f"Does the candidate patch give concrete evidence that it satisfies requirement {r.id!r}?",
+            "question": (
+                f"Does the candidate patch give concrete evidence that it satisfies requirement {r.id!r}? The "
+                "developer's patch is one possible solution, not the only one."
+            ),
             "choices": "boolean",
             "uncertainty": False,
         }
@@ -386,6 +396,8 @@ async def derive_checklist(
     call: StructuredCall, judge: DecisionModel, case: AddressCase, tree: Path | None = None
 ) -> list[Requirement]:
     """FineCR's stage 1 (``call``, an agent), then ``judge`` must find every requirement met by the developer's fix."""
+    if len(case.developer_fix) > MAX_PATCH_CHARS:  # judge_patch wouldn't judge it, so no checklist could pass
+        raise ValueError(f"case=<{case.case_id}> | the developer's fix is too large to judge")
     prompt = _checklist_prompt(case)
     feedback = ""
     problems: list[str] = []
@@ -539,7 +551,8 @@ async def grade_address(
             return AddressGrade(solved=False, push_back=False, reason="changed the code for a wrong comment")
         state = PUSH_BACK_CONTEXT + (
             f"<wrong_comment>\n{case.comments[0].body}\n</wrong_comment>\n\n"
-            f"<correct_comment>\n{case.original_comment}\n</correct_comment>\n\n<reply>\n{response.reply}\n</reply>"
+            f"<correct_comment>\n{case.original_comment}\n</correct_comment>\n\n"
+            f"<reply>\n{untrusted(response.reply)}\n</reply>"
         )
         try:
             pushes_back = (await ask_all(judge, state, {"pushes_back": PUSH_BACK_QUESTION}))["pushes_back"] is True
@@ -584,10 +597,11 @@ def _checklist_prompt(case: AddressCase) -> str:
 
 def _judge_prompt(case: AddressCase, patch: str, tree: Path | None) -> str:
     requirements = "\n".join(f"<requirement id={r.id!r}>\n{r.text}\n</requirement>" for r in case.requirements)
-    code = f"<code_at_head>\n{_code_near(tree, case, patch)}\n</code_at_head>\n\n" if tree else ""
+    # The candidate's file names reach the head code's labels, so that block is escaped too.
+    code = f"<code_at_head>\n{untrusted(_code_near(tree, case, patch))}\n</code_at_head>\n\n" if tree else ""
     return (
         f"{_comments_block(case)}\n\n<checklist>\n{requirements}\n</checklist>\n\n{code}"
-        f"<candidate_patch>\n{patch}\n</candidate_patch>\n\n<developer_patch>\n{case.developer_fix}\n</developer_patch>"
+        f"<candidate_patch>\n{untrusted(patch)}\n</candidate_patch>\n\n<developer_patch>\n{case.developer_fix}\n</developer_patch>"
     )
 
 

@@ -395,6 +395,57 @@ def test_a_force_pushed_step_with_a_conflicting_merge_keeps_the_prs_fix(tmp_path
     assert _git(repo, "diff", base, merged, "--", "f.txt") == "", "main's change and the conflict fix are left out"
 
 
+def test_a_conflicting_rebase_from_a_force_pushed_head_never_takes_mains_merge_as_the_base(tmp_path):
+    """Main's tip x is itself a merge commit; the reviewed head r is rebased onto x with a conflict. x is in
+    ``r..sha`` but is main's, not the PR's, so the base falls back to r."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / "f.txt").write_text("1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "checkout", "-q", "-b", "pr")
+    (repo / "f.txt").write_text("pr\n")
+    _git(repo, "commit", "-q", "-am", "pr")
+    reviewed = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "side", "main")
+    (repo / "f.txt").write_text("side\n")
+    _git(repo, "commit", "-q", "-am", "side")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "--no-edit", "side")
+    x = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "rebased")
+    (repo / "f.txt").write_text("pr on side\n")
+    _git(repo, "commit", "-q", "-am", "pr, rebased")
+    sha = _git(repo, "rev-parse", "HEAD")
+
+    assert rc.rebased_base(repo, x, reviewed, sha) == reviewed
+
+
+def test_compliance_reads_paths_with_spaces_and_non_ascii_names(tmp_path):
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    names = ["a.py", "my file.py", "café.py"]
+    for name in names:
+        (repo / name).write_text("start\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "c1")
+    c1 = _git(repo, "rev-parse", "HEAD")
+    for name in names:
+        (repo / name).write_text(f"start\nfixed line in {name}\n")
+    _git(repo, "commit", "-q", "-am", "fix")
+    fix = _git(repo, "rev-parse", "HEAD")
+    round_ = rc.ReviewRound(index=0, head_sha=c1, commits=[c1], later_commits=[fix], pr_files=names)
+    general = rc.Feedback(id="g", kind="discussion", author=STRANDLY, body="b", created_at=_at(5), anchor_sha=c1)
+    comment = rc.LabeledComment(feedback=general, link=rc.Link(status="resolved", commits=[fix], candidates=[fix]))
+
+    result = rc.compliance(comment, round_, repo, fix, None)
+
+    assert result is not None and result.fix_lines == 3
+    assert result.kept_at_merge == 1.0, "each added line is looked up in its own file"
+
+
 def test_general_comment_candidates_skip_steps_that_change_no_pr_file(tmp_path):
     repo = tmp_path / "r"
     repo.mkdir()
@@ -499,3 +550,30 @@ def test_strandly_reporting_its_own_fix_is_not_review():
     )
     (round_,) = rc.extract_rounds(record)
     assert {c.feedback.id: c.dropped for c in round_.comments} == {"s1": "Strandly reporting its own fix", "s2": None}
+
+
+@pytest.mark.parametrize(
+    ("body", "fix_report"),
+    [
+        ("Checked in 2cc7db9: the test is now split", True),
+        ("Confirmed and fixed in 0d4e5e5. A test resolves", True),
+        ("@nhungbi Done in `cc191228e`, all three:", True),
+        ("@nhungbi @Unshure Done in `ea2f6fd66`, `d75338406`", True),
+        ("@yonib05 done in b16f3d5c3: the retry", True),
+        ("Resolved in 529bb6854. The test now compares", True),
+        ("Removed in `e6feb70f3`. The model still checks", True),
+        ("Reverted in `e6feb70f3`.", True),
+        ("Added the comment at both call sites in 4cdf89e.", True),
+        ("@nhungbi Updated in `7e6aefeaa`. The Python sentences", True),
+        ("Pushed `3023ade94` after an API bar-raiser pass.", True),
+        ("This is fixed at `8cd8658`. The `case_summary` call", True),
+        ("Good catch. Fixed in 7768fd6ca: `_CONNECT_TIMEOUTS`", True),
+        ("Mostly resolved by the rescope in `c9acba0`.", True),
+        ("**Important**: the change added in `abc1234` breaks parse()", False),
+        ("I checked this on 13d51059a. It still fails on None.", False),
+        ("**Approve.** @nhungbi both findings are fixed at `fdc1655`. Two nits:", False),
+        ("Fixed the typo? Please also rename it.", False),
+    ],
+)
+def test_fix_report_forms(body, fix_report):
+    assert bool(rc._FIX_REPORT.match(body)) is fix_report

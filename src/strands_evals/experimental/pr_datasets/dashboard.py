@@ -5,7 +5,8 @@ cases, address-review cases) and writes one self-contained HTML file: open it in
 A step with no output directory shows as "not run". The page uses the strands-evals UI's own
 stylesheet and theme script (``strands_evals/cli/assets``), so it looks like that UI. All PR and
 comment text is put in the page as JSON and shown with ``textContent``, so nothing from GitHub is
-parsed as HTML.
+parsed as HTML. The theme script keeps the light or dark choice in a cookie, which browsers don't keep
+for a page opened from a file, so the choice resets on reload.
 """
 
 import json
@@ -42,6 +43,10 @@ STEP_MODELS: dict[str, list[dict[str, Any]]] = {
         {"kind": "Agent", "for": "RRSJ checklist"},
         {"kind": "DecisionModel", "for": "RRSJ requirement judge; push-back judge"},
         {"kind": "container", "for": "resolution tests"},
+    ],
+    "Split": [
+        {"kind": "Agent", "for": "memorization probe (the model under test)"},
+        {"kind": "DecisionModel", "for": "memorization rating"},
     ],
 }
 """What runs each step: every classification is a ``DecisionModel``; an Agent writes text or reads the repo."""
@@ -235,8 +240,10 @@ def _split(decision: Any, cutoff: datetime | None) -> dict[str, Any]:
     if cutoff is None:
         return _step("Split", "not-run", "no --cutoff given")
     details = [f"kept with related PRs {decision.group}"] if len(decision.group) > 1 else []
-    status = "done" if decision.split == "test" else "partial"
-    return _step("Split", status, f"{decision.split}: {decision.reason}", details)
+    if decision.split == "train":
+        return _step("Split", "partial", f"train: {decision.reason}", details)
+    details.append("Its cases stay in training until a memorization check finds no strong contamination.")
+    return _step("Split", "done", f"test side: {decision.reason}", details)
 
 
 def _round_details(labels: ReviewLabels | None) -> list[dict[str, Any]]:
@@ -438,7 +445,9 @@ function funnel() {
   box.replaceChildren();
   stepNames.forEach((name, i) => {
     const statuses = rows.map(r => r.steps[i].status);
-    const passed = statuses.filter(s => s === "done" || s === "partial").length;
+    // Training (partial) passes the other steps; the Split box counts the held-out test side only.
+    const split = name === "Split";
+    const passed = statuses.filter(s => s === "done" || (s === "partial" && !split)).length;
     const notRun = statuses.every(s => s === "not-run");
     const bar = el("div", {class: "passbar"}); const fill = el("span");
     fill.style.width = notRun ? "0" : (100 * passed / Math.max(rows.length, 1)) + "%";
@@ -446,7 +455,7 @@ function funnel() {
     box.append(el("div", {class: "stat"},
       el("span", {class: "v" + (notRun ? " none" : ""), text: notRun ? "–" : String(passed)}),
       el("span", {class: "k", text: name}),
-      el("span", {class: "n", text: notRun ? "not run" : `of ${rows.length} PRs`}),
+      el("span", {class: "n", text: notRun ? "not run" : `${split ? "test side " : ""}of ${rows.length} PRs`}),
       bar, kinds(name)));
   });
 }

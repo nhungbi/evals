@@ -248,6 +248,7 @@ def test_a_date_only_cutoff_includes_that_day():
     assert decisions[("o/r", 1)].split == "train" and decisions[("o/r", 1)].reason == "merged on or before 2026-12-10"
     assert decisions[("o/r", 2)].split == "test"
     assert splits.parse_cutoff("2026-12-10T12:00").tzinfo == timezone.utc
+    assert splits.parse_cutoff("2028-02") == splits.parse_cutoff("2028-02-29"), "a month means its last day"
     with pytest.raises(ValueError, match="timezone-aware"):
         splits.assign_splits(records, datetime(2026, 12, 10))
 

@@ -4,10 +4,11 @@ The base image holds the repo at the start commit with its test environment inst
 is what grading runs in. The agent image starts from it, removes the hidden files and
 rebuilds the repo as one fresh commit, so no history or hidden test is reachable.
 
-Dependencies are pinned by date: ``UV_EXCLUDE_NEWER`` makes uv (and hatch, which installs
-with uv) ignore any package uploaded after the start commit, the same idea as SWE-bench-Live's
-pip proxy. The network denylist maps code hosts to ``0.0.0.0`` at run time; build steps keep
-full access, since setup is trusted.
+Dependencies are pinned by date: ``UV_EXCLUDE_NEWER`` makes uv ignore any package uploaded after
+the start commit, the same idea as SWE-bench-Live's pip proxy. Hatch installs with pip unless told
+otherwise, which ignores that variable, so ``HATCH_ENV_TYPE_VIRTUAL_UV_PATH`` makes it use uv for
+environments that don't set ``installer`` themselves. The network denylist maps code hosts to
+``0.0.0.0`` at run time; build steps keep full access, since setup is trusted.
 """
 
 import hashlib
@@ -82,7 +83,7 @@ TIMED_OUT = 124
 """Exit code ``ContainerRuntime.run`` returns when a run timed out, as coreutils ``timeout`` does."""
 
 BUILD_FAILED = -1
-"""Exit code ``EnvironmentCheck`` records for an image that did not build."""
+"""Exit code ``EnvironmentCheck`` records for an image that was not built or did not build."""
 
 RUNNER_USER = "runner"
 """Unprivileged account that grading runs tests as. It owns the repo and the test environment, so it
@@ -208,6 +209,20 @@ def pre_merge_sha(clone: Path, merge_sha: str) -> str:
     return _git(clone, "rev-parse", f"{merge_sha}^1").strip()
 
 
+def pr_start_sha(clone: Path, record: PullRequestRecord) -> str | None:
+    """``pre_merge_sha`` of the PR's merge commit, or None if it has none or the diff from there misses a file
+    the PR changed: after a rebase merge the first parent is the PR's own second-to-last commit, which
+    already holds part of the fix. A truncated file list isn't checked."""
+    if record.merge_commit_sha is None:
+        return None
+    start = pre_merge_sha(clone, record.merge_commit_sha)
+    if record.files and "files" not in record.truncated:
+        changed = _git(clone, "diff", "--name-only", "-z", "--no-renames", start, record.merge_commit_sha)
+        if not set(record.files) <= set(changed.split("\0")):
+            return None
+    return start
+
+
 def commit_date(clone: Path, sha: str) -> datetime:
     return datetime.fromisoformat(_git(clone, "show", "-s", "--format=%cI", sha).strip())
 
@@ -255,12 +270,18 @@ def spec_for(
 
 
 def base_dockerfile(spec: EnvironmentSpec) -> str:
+    """The grading image's Dockerfile.
+
+    The pretend version is the generic form, so it also applies to any dependency built from an sdist that
+    reads its version with setuptools-scm. The per-distribution ``..._FOR_<DIST>`` form can't be used:
+    hatch-vcs doesn't pass the project name to setuptools-scm, so that form never matches the repo itself.
+    """
     return f"""\
 FROM python:{spec.python}-slim
 RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
 ENV UV_EXCLUDE_NEWER={spec.start_date.isoformat()} PIP_DISABLE_PIP_VERSION_CHECK=1 \\
     SETUPTOOLS_SCM_PRETEND_VERSION={spec.version} VCS_VERSIONING_PRETEND_VERSION={spec.version} \\
-    HATCH_DATA_DIR=/opt/hatch
+    HATCH_DATA_DIR=/opt/hatch HATCH_ENV_TYPE_VIRTUAL_UV_PATH=/usr/local/bin/uv
 RUN pip install --no-cache-dir uv && uv pip install --system hatch
 COPY repo {REPO_DIR}
 WORKDIR {spec.workdir}
@@ -361,24 +382,27 @@ def freeze(runtime: ContainerRuntime, spec: EnvironmentSpec) -> None:
 
 
 def parse_freeze(text: str) -> dict[str, str]:
-    """``name==version`` lines to a dict; editable and URL installs keep the whole requirement as the value."""
+    """``name==version`` lines to a dict; a URL install keeps the whole requirement as the value.
+
+    Editable installs (``-e file:///...``, the repo itself) are left out: the line names no package.
+    """
     installed = {}
     for line in text.splitlines():
         line = line.strip()
-        if not line or line.startswith("#"):
+        if not line or line.startswith(("#", "-e ")):
             continue
         name, sep, version = line.partition("==")
         if sep:
             installed[name.strip()] = version.strip()
         else:
-            installed[line.split(" @ ", 1)[0].removeprefix("-e ").strip()] = line
+            installed[line.split(" @ ", 1)[0].strip()] = line
     return installed
 
 
 class EnvironmentCheck(BaseModel):
     """Exit codes of the start commit's own test suite in each image (pytest: 0 all passed, 1 some failed).
 
-    An image that did not build gives ``BUILD_FAILED`` for both, with the reason in ``error``.
+    Images that were not built, or did not build, give ``BUILD_FAILED`` for both, with the reason in ``error``.
     """
 
     repo: str
@@ -398,9 +422,18 @@ def check_environment(
 ) -> EnvironmentCheck:
     """Build both images at the PR's pre-merge commit and run its existing tests in each."""
     clone = ensure_clone(record.repo, clones)
-    merge_sha = record.merge_commit_sha or record.head_sha
-    ensure_commit(clone, merge_sha)
-    sha = pre_merge_sha(clone, merge_sha)
+    if record.merge_commit_sha:
+        ensure_commit(clone, record.merge_commit_sha)
+    sha = pr_start_sha(clone, record)
+    if sha is None:
+        return EnvironmentCheck(
+            repo=record.repo,
+            pr=record.number,
+            start_sha="",
+            base_exit=BUILD_FAILED,
+            agent_exit=BUILD_FAILED,
+            error="no start commit: no merge commit, or a rebase merge",
+        )
     out = work / record.repo.replace("/", "__") / sha[:12]
     tree = out / "base" / "repo"
     if not tree.exists():

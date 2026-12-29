@@ -3,17 +3,24 @@
 Each judge is a ``DecisionModel``: an ``LLMDecisionModel`` over any Strands model (``llm_judge``),
 or a System One backend such as ``DecisionsAPIDecisionModel`` or ``SageMakerDecisionModel``, which
 also reports per-answer probabilities. Each judge sees the problem statement, the source patch and
-the test patch (SWE-rebench V2's "Verified-E" setup, which had the highest precision) and answers
-two questions on SWE-bench Verified's 0-3 scales. A case passes a judge when both answers are 0
-or 1. An ``Uncertain`` answer fails it. The held-out test set needs every judge to pass the case;
-training cases can use ``passes(unanimous=False)``, a majority.
+the test patch, as in SWE-rebench V2's "Verified-E" setup, and answers two questions on SWE-bench
+Verified's 0-3 scales. A case passes a judge when both answers are 0 or 1. An ``Uncertain`` answer
+fails it. The held-out test set needs every judge to pass the case; training cases can use
+``passes(unanimous=False)``, a majority.
+
+This is adapted from Verified-E, not the same: Verified-E asks issue clarity only, with a few-shot
+example per level and a written explanation before the answer, and is scored against
+``underspecified`` alone. Here a second question covers test scope, and ``LLMDecisionModel`` answers
+in one forced tool call with no explanation or examples. So the paper's precision doesn't carry over.
 
 ``calibrate`` measures a judge setup against SWE-bench Verified's human labels
-(``ensembled_annotations_public.csv`` from OpenAI's annotation release), as SWE-rebench V2 did.
+(``ensembled_annotations_public.csv`` from OpenAI's annotation release), and reports issue clarity
+against ``underspecified`` alone too, the number comparable with SWE-rebench V2's.
 """
 
 import asyncio
 import csv
+import hashlib
 import logging
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -30,8 +37,10 @@ TASK_CONTEXT = """\
 You review a software engineering task built from a merged pull request. A coding agent will get
 only the problem statement and the repository before the change. Hidden tests from the pull
 request decide whether its fix is correct. You also see the reference fix and the hidden tests,
-which the agent never sees. Judge only from what is shown.
+which the agent never sees. Judge only from what is shown. Answer each question with one of its
+options; choose 'uncertain' only when no option is clearly supported.
 """
+"""The framing goes in the system prompt: ``LLMDecisionModel`` treats the user content as data."""
 
 LEVELS = ["0", "1", "2", "3"]
 
@@ -67,9 +76,12 @@ class JudgeVerdict(BaseModel):
     """One judge's answers. A score is None when the judge answered ``Uncertain``.
 
     Attributes:
+        judge: The judge's name in ``Judges``.
+        model_id: The model ID the backend reports, else the judge's name.
         probabilities: Per-question distributions over ``"0"``-``"3"``, when the backend reports them.
     """
 
+    judge: str = ""
     model_id: str = ""
     issue_clarity: int | None
     test_scope: int | None
@@ -83,20 +95,21 @@ class JudgeVerdict(BaseModel):
 
 def llm_judge(model_id: str) -> DecisionModel:
     """A Bedrock model as a decision model, with strict tool use so answers fit the choices."""
-    return LLMDecisionModel(model=BedrockModel(model_id=model_id, strict_tools=True))
+    return LLMDecisionModel(model=BedrockModel(model_id=model_id, strict_tools=True), system_prompt=TASK_CONTEXT)
 
 
 def judge_state(statement: str, source_patch: str, test_patch: str) -> str:
+    """The three fields in tags named with a hash of their content, so text in a field can't close its tag."""
+    tag = hashlib.sha256("\0".join((statement, source_patch, test_patch)).encode()).hexdigest()[:8]
     return (
-        f"{TASK_CONTEXT}\n"
-        f"<problem_statement>\n{statement}\n</problem_statement>\n\n"
-        f"<reference_fix>\n{source_patch}\n</reference_fix>\n\n"
-        f"<hidden_tests>\n{test_patch}\n</hidden_tests>"
+        f"<problem_statement_{tag}>\n{statement}\n</problem_statement_{tag}>\n\n"
+        f"<reference_fix_{tag}>\n{source_patch}\n</reference_fix_{tag}>\n\n"
+        f"<hidden_tests_{tag}>\n{test_patch}\n</hidden_tests_{tag}>"
     )
 
 
 Judges = dict[str, DecisionModel]
-"""Judges by name, e.g. the model ID; the name goes on each verdict when the backend reports none."""
+"""Judges by name, e.g. the model ID."""
 
 
 async def judge_case_async(statement: str, source_patch: str, test_patch: str, judges: Judges) -> list[JudgeVerdict]:
@@ -115,7 +128,11 @@ async def judge_case_async(statement: str, source_patch: str, test_patch: str, j
             logger.warning("judge=<%s> | judge call failed: %s", name, result)
             verdicts.append(
                 JudgeVerdict(
-                    model_id=name, issue_clarity=None, test_scope=None, uncertain_reasons={"error": str(result)}
+                    judge=name,
+                    model_id=name,
+                    issue_clarity=None,
+                    test_scope=None,
+                    uncertain_reasons={"error": str(result)},
                 )
             )
         else:
@@ -139,6 +156,7 @@ def _verdict(name: str, result: DecisionResult) -> JudgeVerdict:
         else:
             scores[question_id] = int(answer)
     return JudgeVerdict(
+        judge=name,
         model_id=result.metadata.model_id or name,
         issue_clarity=scores["issue_clarity"],
         test_scope=scores["test_scope"],
@@ -181,12 +199,28 @@ def load_verified_labels(path: Path) -> dict[str, HumanLabel]:
 
 
 class Calibration(BaseModel):
-    """How well the judges' rejections match the human 'flawed' label (score 2 or 3 on either question)."""
+    """How well the judges' rejections match the human 'flawed' label (score 2 or 3 on either question).
+
+    Attributes:
+        issue_clarity: The same counts for issue clarity alone against ``underspecified`` alone, as
+            SWE-rebench V2 scored Verified-E.
+    """
 
     examples: int
     true_rejections: int
     false_rejections: int
     missed_flaws: int
+    issue_clarity: "Calibration | None" = None
+
+    @classmethod
+    def count(cls, outcomes: list[tuple[bool, bool]]) -> "Calibration":
+        """From (rejected, flawed) pairs."""
+        return cls(
+            examples=len(outcomes),
+            true_rejections=sum(rejected and flawed for rejected, flawed in outcomes),
+            false_rejections=sum(rejected and not flawed for rejected, flawed in outcomes),
+            missed_flaws=sum(flawed and not rejected for rejected, flawed in outcomes),
+        )
 
     @property
     def precision(self) -> float:
@@ -209,17 +243,17 @@ def calibrate(
 
     Rows come from the SWE-bench test split; only those with a human label are scored.
     """
-    true_rej = false_rej = missed = total = 0
+    both: list[tuple[bool, bool]] = []
+    clarity: list[tuple[bool, bool]] = []
     for row in examples:
         label = labels.get(row["instance_id"])
         if label is None:
             continue
-        total += 1
-        rejected = not passes(judge(row["problem_statement"], row["patch"], row["test_patch"]), unanimous)
-        if rejected and label.flawed:
-            true_rej += 1
-        elif rejected:
-            false_rej += 1
-        elif label.flawed:
-            missed += 1
-    return Calibration(examples=total, true_rejections=true_rej, false_rejections=false_rej, missed_flaws=missed)
+        verdicts = judge(row["problem_statement"], row["patch"], row["test_patch"])
+        both.append((not passes(verdicts, unanimous), label.flawed))
+        # With test scope set to a pass, a verdict passes on issue clarity alone.
+        clear = [v.model_copy(update={"test_scope": 0}) for v in verdicts]
+        clarity.append((not passes(clear, unanimous), label.underspecified > PASSING_SCORE))
+    result = Calibration.count(both)
+    result.issue_clarity = Calibration.count(clarity)
+    return result

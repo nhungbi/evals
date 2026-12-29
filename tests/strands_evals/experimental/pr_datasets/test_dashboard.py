@@ -74,12 +74,15 @@ def test_dashboard_shows_each_step_and_escapes_pr_text(tmp_path):
     page = out.read_text()
     assert count == 2 and page.count("</script>") == 3, "PR text can't close the data element"
     assert "__CSS__" not in page and "--brand: #00cc60" in page, "styled by the strands-evals UI's ui.css"
-    assert '<div class="brand"' in page and 'class="theme-toggle"' in page
+    bar = page[page.index('<header class="bar">') : page.index('<span class="name">')]
+    assert '<div class="brand"' in bar and "<svg" in bar, "the UI's wordmark, not the plain-text fallback"
+    assert 'class="theme-toggle"' in page
     rows = {r["number"]: r for r in _data(page)["rows"]}
     steps = {s["name"]: s for s in rows[1]["steps"]}
     assert steps["Fix pre-check"]["status"] == "done"
     assert steps["Review rounds"]["status"] == "partial" and "1 eligible comment" in steps["Review rounds"]["summary"]
-    assert steps["Fix case"]["status"] == "not-run" and steps["Split"]["summary"].startswith("test")
+    assert steps["Fix case"]["status"] == "not-run" and steps["Split"]["summary"].startswith("test side")
+    assert "memorization check" in steps["Split"]["details"][-1]
     assert rows[1]["tags"] == ["B3"] and rows[1]["rounds"][0]["comments"][0]["body"] == "<b>x</b>"
     second = {s["name"]: s for s in rows[2]["steps"]}
     assert second["Fix pre-check"]["status"] == "skipped" and second["Review rounds"]["status"] == "skipped"
@@ -88,6 +91,96 @@ def test_dashboard_shows_each_step_and_escapes_pr_text(tmp_path):
     assert set(models) <= set(steps), "model badges only name real steps"
     assert [m["kind"] for m in models["Review rounds"]] == ["DecisionModel"]
     assert [m["kind"] for m in models["Review cases"]] == ["Agent", "DecisionModel"]
+    assert [m["kind"] for m in models["Split"]] == ["Agent", "DecisionModel"], "the memorization check"
+
+
+def test_dashboard_reads_case_directories_and_screened_rounds(tmp_path):
+    from strands_evals.experimental.pr_datasets.address_review import AddressCase, CommentToAddress
+    from strands_evals.experimental.pr_datasets.environment import EnvironmentSpec
+    from strands_evals.experimental.pr_datasets.fix_cases import FixCase
+    from strands_evals.experimental.pr_datasets.judges import JudgeVerdict
+    from strands_evals.experimental.pr_datasets.quality import LeftoverHint
+    from strands_evals.experimental.pr_datasets.review_cases import ReviewCase
+    from strands_evals.experimental.pr_datasets.review_comments import Link
+
+    hostile = _pr(2).model_copy(update={"url": "javascript:alert(1)"})
+    fix = FixCase(
+        case_id="task_1",
+        repo="strands-agents/evals",
+        pr=1,
+        start_sha="s" * 40,
+        problem_statement="Bug",
+        linked_issues=[9],
+        environment=EnvironmentSpec(repo="strands-agents/evals", start_sha="s", start_date=NOW, package_dir="."),
+        source_patch="",
+        test_patch="",
+        test_files=["tests/test_a.py"],
+        fail_to_pass=["t::f"],
+        pass_to_pass=[],
+        merged_at=NOW.isoformat(),
+        judge_verdicts=[JudgeVerdict(issue_clarity=0, test_scope=0)],
+    )
+    leftover = fix.model_copy(
+        update={
+            "case_id": "task_2",
+            "pr": 2,
+            "construction": "patch-reversal",
+            "fidelity": 0.9,
+            "tags": ["leftover-hint"],
+            "leftover_hints": [LeftoverHint(path="README.md", line=3, term="parse", text="parse")],
+        }
+    )
+    review = ReviewCase(
+        case_id="review_1_0", repo="strands-agents/evals", pr=1, round_index=0, title="t", body="", base_sha="b",
+        head_sha="h", diff="", reference=[], merged_at="",
+    )  # fmt: skip
+    comment = CommentToAddress(id="c", body="b", kind="inline", path="a.py", line=1, criterion="Design focus")
+    address = AddressCase(
+        case_id="address_1_0", repo="strands-agents/evals", pr=1, round_index=0, title="t", body="", head_sha="h",
+        comments=[comment], developer_patch="", merged_at="",
+    )  # fmt: skip
+    for name, cases in {"fix": [fix, leftover], "review": [review], "address": [address]}.items():
+        (tmp_path / name).mkdir()
+        for case in cases:
+            (tmp_path / name / f"{case.case_id}.json").write_text(case.model_dump_json())
+    pushed = address.model_copy(update={"case_id": "address_1_0_pushback_c_negation", "push_back": True})
+    (tmp_path / "address" / f"{pushed.case_id}.json").write_text(pushed.model_dump_json())
+    feedback = Feedback(
+        id="c", kind="inline", author=Author(login="rev"), body="b", created_at=NOW, anchor_sha="h", path="a.py"
+    )
+    acted = LabeledComment(feedback=feedback, actionable=True, link=Link(status="resolved", commits=["c2"]))
+    screened = ReviewLabels(
+        repo="strands-agents/evals",
+        pr=1,
+        title="t",
+        author=Author(login="dev"),
+        merged_at=NOW,
+        rounds=[ReviewRound(index=0, head_sha="h" * 40, commits=["h"], later_commits=["c2"], comments=[acted])],
+    )
+    (tmp_path / "labels").mkdir()
+    (tmp_path / "labels" / "pr-1.json").write_text(screened.model_dump_json())
+
+    data = dashboard.dashboard_data(
+        [_pr(1), hostile], tmp_path / "labels", tmp_path / "fix", tmp_path / "review", tmp_path / "address"
+    )
+
+    rows = {r["number"]: {s["name"]: s for s in r["steps"]} for r in data["rows"]}
+    assert (rows[1]["Fix case"]["status"], rows[1]["Fix case"]["summary"]) == ("done", "test-set eligible")
+    assert "judges: 1 of 1 pass" in rows[1]["Fix case"]["details"]
+    second = rows[2]["Fix case"]
+    assert (second["status"], second["summary"]) == ("partial", "training only")
+    assert (
+        "Change2Task fidelity 0.9" in second["details"] and "1 leftover hints, first in README.md" in second["details"]
+    )
+    assert (rows[1]["Review rounds"]["status"], rows[1]["Review rounds"]["summary"]) == (
+        "done",
+        "1 acted-on of 1 screened",
+    )
+    assert rows[1]["Review cases"]["summary"] == "1 cases" and rows[2]["Review cases"]["status"] == "skipped"
+    assert rows[1]["Address-review cases"]["summary"] == "1 cases + 1 push-back"
+    assert rows[2]["Review rounds"]["summary"] == "no review round"
+    page = dashboard._page(data)
+    assert 'r.url.startsWith("https://github.com/")' in page, "only GitHub URLs become links (not javascript:)"
 
 
 def test_rounds_with_nothing_to_label_are_stopped_not_partial():

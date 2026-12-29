@@ -121,3 +121,27 @@ def test_a_merge_from_main_note_relates_nothing():
     tag_records([a, b, follow_up])
 
     assert a.related_prs == [] and follow_up.related_prs == [2], "only the mention inside the merge note is ignored"
+
+
+@pytest.mark.parametrize(
+    ("body", "related"),
+    [
+        ("Builds on strands-agents/evals#2", True),
+        ("Builds on Strands-Agents/Evals#2", True),
+        ("Builds on other/repo#2", False),
+        ("Fixes https://github.com/strands-agents/evals/issues/2", True),
+        ("Follow-up to [#2](https://github.com/strands-agents/evals/pull/2)", True),
+        ("Follow-up to (#2)", True),
+        ("See docs/file.md#2", False),
+        ("Use `color: #2` for the border", False),
+        ("```css\n.box { color: #2; }\n```\nNo PR here", False),
+        ("Fixed in a&#2;b", False),
+    ],
+)
+def test_which_reference_forms_count(body, related):
+    a, b = _record(1, body=body), _record(2)
+    a.files = b.files = ["x.py"]
+
+    tag_records([a, b])
+
+    assert a.related_prs == ([2] if related else [])

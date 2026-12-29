@@ -97,6 +97,7 @@ def test_base_dockerfile_pins_dependencies_by_date():
     assert "hatch env create hatch-test.py3.12" in dockerfile
     assert "core.hooksPath /dev/null" in dockerfile
     assert "HATCH_DATA_DIR=/opt/hatch" in dockerfile
+    assert "HATCH_ENV_TYPE_VIRTUAL_UV_PATH=/usr/local/bin/uv" in dockerfile, "hatch's default installer is pip"
     assert "useradd -m runner && chown -R runner /app /opt/hatch" in dockerfile
 
 
@@ -255,3 +256,58 @@ def test_a_failed_build_is_reported_not_raised(clone, tmp_path, monkeypatch):
 
     assert (check.base_exit, check.agent_exit, check.tests_ran) == (env.BUILD_FAILED, env.BUILD_FAILED, False)
     assert check.error.startswith("image build failed")
+
+
+def _merged(merge_sha, files=()):
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    return PullRequestRecord(
+        repo="strands-agents/harness-sdk",
+        number=7,
+        url="u",
+        title="t",
+        body="",
+        author=Author(login="a"),
+        created_at=now,
+        merged_at=now,
+        base_ref="main",
+        base_sha="b",
+        head_sha="h",
+        merge_commit_sha=merge_sha,
+        files=list(files),
+    )
+
+
+def test_pr_start_sha_skips_a_rebase_merge(clone):
+    """Rebasing a two-commit PR onto main: the merge commit is the PR's last commit and its parent the first."""
+    _git(clone, "checkout", "-q", "-b", "rebased", "HEAD^1")
+    for name in ("a.py", "b.py"):
+        (clone / "strands-py" / name).write_text(f"{name}\n")
+        _git(clone, "add", "-A")
+        _git(clone, "commit", "-q", "-m", name)
+    last = _git(clone, "rev-parse", "HEAD")
+    files = ["strands-py/a.py", "strands-py/b.py"]
+
+    assert env.pr_start_sha(clone, _merged(last, files)) is None
+    assert env.pr_start_sha(clone, _merged(last)) == _git(clone, "rev-parse", "HEAD^1"), "no file list to check"
+    truncated = _merged(last, files).model_copy(update={"truncated": ["files"]})
+    assert env.pr_start_sha(clone, truncated) is not None
+    merge = _git(clone, "rev-parse", "main")
+    assert env.pr_start_sha(clone, _merged(merge, ["strands-py/a.py"])) == _git(clone, "rev-parse", "main^1")
+    assert env.pr_start_sha(clone, _merged(None)) is None
+
+
+def test_check_environment_without_a_start_commit_builds_nothing(clone, tmp_path, monkeypatch):
+    """No fallback to ``head_sha``: its first parent is a PR commit for any multi-commit PR."""
+    monkeypatch.setattr(env, "ensure_clone", lambda repo, clones: clone)
+    runtime = FakeRuntime([])
+
+    check = env.check_environment(_merged(None), tmp_path / "clones", tmp_path / "work", runtime)
+
+    assert (check.start_sha, check.base_exit, check.tests_ran) == ("", env.BUILD_FAILED, False)
+    assert "no merge commit" in check.error and runtime.built == []
+
+
+def test_parse_freeze_leaves_out_editable_installs():
+    text = "# comment\nhatch==1.0\n-e file:///app/strands-py\nfoo @ file:///wheels/foo.whl\n\n"
+
+    assert env.parse_freeze(text) == {"hatch": "1.0", "foo": "foo @ file:///wheels/foo.whl"}

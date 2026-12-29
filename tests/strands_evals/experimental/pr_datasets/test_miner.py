@@ -1,6 +1,8 @@
 from typing import Any
 
-from strands_evals.experimental.pr_datasets import mine_merged_prs
+import pytest
+
+from strands_evals.experimental.pr_datasets import GitHubError, mine_merged_prs
 
 
 def _conn(nodes: list[Any], more: bool = False) -> dict[str, Any]:
@@ -169,3 +171,61 @@ def test_linked_issue_truncation_is_recorded():
     node = _pr(1, ["a.py"], closingIssuesReferences=_conn([], more=True))
     record = mine_merged_prs(FakeClient([[node]]), "strands-agents/evals", limit=1)[0]
     assert record.truncated == ["closingIssuesReferences"]
+
+
+def test_null_connections_and_items_count_as_truncated():
+    """files, reviews and closingIssuesReferences are nullable in GitHub's schema, as is every nodes item."""
+    thread = {"id": "t1", "isResolved": False, "isOutdated": False, "comments": _conn([None])}
+    node = _pr(1, ["a.py"], reviews=None, closingIssuesReferences=None, reviewThreads=_conn([thread]))
+    node["files"] = None
+    node["commits"]["nodes"].append(None)
+
+    records = mine_merged_prs(FakeClient([[None, node]]), "strands-agents/evals", limit=5)
+
+    assert [r.number for r in records] == [1], "a null PR node is skipped"
+    record = records[0]
+    assert record.files == [] and record.reviews == [] and record.linked_issues == [] and len(record.commits) == 1
+    assert record.truncated == ["files", "commits", "reviews", "closingIssuesReferences", "reviewThreads.comments"]
+
+
+class PartialClient(FakeClient):
+    """Fails page ``fail_at`` with GraphQL errors, keeping or dropping its partial data."""
+
+    def __init__(self, pages, fail_at, errors, keep_data=True):
+        super().__init__(pages)
+        self.fail_at, self.errors, self.keep_data = fail_at, errors, keep_data
+
+    def graphql(self, query, variables):
+        data = super().graphql(query, variables)
+        if len(self.calls) - 1 == self.fail_at:
+            raise GitHubError("GitHub GraphQL errors", data=data if self.keep_data else None, errors=self.errors)
+        return data
+
+
+def test_an_error_inside_one_pr_keeps_the_page():
+    errors = [{"type": "FORBIDDEN", "path": ["repository", "pullRequests", "nodes", 0, "closingIssuesReferences"]}]
+    client = PartialClient([[_pr(2, ["a.py"], closingIssuesReferences=None), _pr(1, ["b.py"])]], 0, errors)
+
+    records = mine_merged_prs(client, "strands-agents/evals", limit=5)
+
+    assert [r.number for r in records] == [2, 1] and records[0].truncated == ["closingIssuesReferences"]
+
+
+@pytest.mark.parametrize(
+    ("errors", "keep_data"),
+    [([{"type": "FORBIDDEN", "path": ["repository"]}], True), ([{"type": "INTERNAL"}], True), ([], False)],
+)
+def test_an_error_outside_a_pr_still_stops_the_run(errors, keep_data):
+    client = PartialClient([[_pr(1, ["a.py"])]], 0, errors, keep_data)
+    with pytest.raises(GitHubError):
+        mine_merged_prs(client, "strands-agents/evals", limit=5)
+
+
+def test_on_page_gets_each_page_before_a_later_page_fails():
+    client = PartialClient([[_pr(3, ["a.py"]), _pr(2, ["x/b.py"])], [_pr(1, ["c.py"])]], 1, [], keep_data=False)
+    saved = []
+
+    with pytest.raises(GitHubError):
+        mine_merged_prs(client, "strands-agents/evals", limit=5, path_prefix="x/", on_page=saved.append)
+
+    assert [[r.number for r in page] for page in saved] == [[2]]
