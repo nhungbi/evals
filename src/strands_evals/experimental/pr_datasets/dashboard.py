@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from .address_review import AddressCase
-from .fix_cases import FixCase, FixInputs, is_test_path, problem_statement
+from .fix_cases import FLAW_TAGS, FixCase, FixInputs, is_test_path, problem_statement
+from .judges import TEST_SCOPE, UNDERSPECIFIED
 from .quality import B2, B2_PRIVATE, B3, LEFTOVER_HINT, PORT, tag_case
 from .records import PullRequestRecord
 from .review_cases import ReviewCase
@@ -57,12 +58,17 @@ STEP_MODELS: dict[str, list[dict[str, Any]]] = {
 
 TAG_MEANINGS: dict[str, str] = {
     B2: "a test calls a name the PR adds or changes that the statement never mentions; given as an interface hint",
-    B2_PRIVATE: "like B2, but the name is private, so the test checks an implementation detail: training only",
+    B2_PRIVATE: "like B2, but the name is private, so the test checks an implementation detail: reported apart",
     B3: "the statement links to something the agent can't open (a URL, a code-host link, another issue)",
     PORT: "a [PORT] issue: the other SDK's change is the answer: training only",
     LEFTOVER_HINT: "a Change2Task task state still mentions what was undone: training only",
+    UNDERSPECIFIED: "a judge rated the statement too vague to know what a correct fix must do, or couldn't decide:"
+    " reported apart",
+    TEST_SCOPE: "a judge said the tests may fail a reasonable fix or check something the statement doesn't ask,"
+    " or couldn't decide: reported apart",
 }
-"""The quality tags (``quality.py``, after SWE-rebench V2's B1-B3); B1 needs agent runs and isn't set yet."""
+"""The quality tags (``quality.py``, after SWE-rebench V2's B1-B3, and the judges' flags); B1 needs agent runs
+and isn't set yet."""
 
 
 def build_dashboard(
@@ -253,7 +259,9 @@ def _fix_case(case: FixCase | None, inputs: FixInputs | None, given: bool) -> di
         if case.leftover_hints:
             fields.append(_field("leftover hints", [f"{h.path}:{h.line} {h.term}" for h in case.leftover_hints]))
         if case.test_set_eligible:
-            return _step("Fix case", "fix", "done", "test-set eligible", fields)
+            flaws = [tag for tag in case.tags if tag in FLAW_TAGS]
+            summary = "test-set eligible" + (f", reported apart: {', '.join(flaws)}" if flaws else "")
+            return _step("Fix case", "fix", "done", summary, fields)
         return _step("Fix case", "fix", "train", "training only", fields)
     later = [
         _field("fail-to-pass and pass-to-pass tests", needs="Docker or Finch (fix-cases)"),

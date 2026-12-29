@@ -9,6 +9,7 @@ from strands.types.exceptions import StructuredOutputException
 from strands_evals.experimental.pr_datasets.judges import (
     JudgeVerdict,
     calibrate,
+    flag_tags,
     judge_case,
     judge_state,
     llm_judge,
@@ -316,6 +317,16 @@ def test_passes_unanimous_or_majority():
     assert not passes(verdicts, unanimous=True)
     assert passes(verdicts, unanimous=False)
     assert not passes([], unanimous=False)
+
+
+def test_flag_tags_name_each_question_any_judge_flagged():
+    unsure = JudgeVerdict(issue_clarity=None, test_scope=0, uncertain_reasons={"issue_clarity": "no repro steps"})
+    failed = JudgeVerdict(issue_clarity=None, test_scope=None, uncertain_reasons={"error": "throttled"})
+
+    assert flag_tags([_verdict(0, 1), _verdict(1, 0)]) == []
+    assert flag_tags([_verdict(0, 1), _verdict(2, 0)]) == ["underspecified"]
+    assert flag_tags([_verdict(0, 3), unsure]) == ["underspecified", "test-scope"]
+    assert flag_tags([failed, _verdict(0, 0)]) == [], "a failed call judged nothing"
 
 
 def test_calibrate_against_human_labels(tmp_path):

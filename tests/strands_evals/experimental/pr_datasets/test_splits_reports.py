@@ -155,6 +155,24 @@ def test_fix_report_by_tag_author_and_construction():
     assert set(report.by_author) == {"human", "untagged"} and report.by_construction["code-mapping"].cases == 1
 
 
+def test_fix_report_clean_leaves_out_flaw_tags():
+    cases = [
+        _fix("a", ["B3"]),
+        _fix("b", ["underspecified"]),
+        _fix("c", ["B2", "B2-private"]),
+        _fix("d", ["test-scope"]),
+    ]
+    grades = {
+        k: FixGrade(passed=k == "a", score=float(k == "a"), fail_to_pass_passed=0, pass_to_pass_passed=0)
+        for k in "abcd"
+    }
+
+    report = reports.fix_report(cases, grades)
+
+    assert (report.overall.cases, report.overall.passed) == (4, 0.25)
+    assert (report.clean.cases, report.clean.passed) == (1, 1.0), "B3 alone isn't a flaw"
+
+
 def test_review_report_macro_averages_overall_defects_and_criteria():
     def grade(recall, precision, defect=None, criterion=None):
         score = rv.Score(correct=recall == 1.0, recall=recall, precision=precision)

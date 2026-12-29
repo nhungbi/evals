@@ -26,6 +26,7 @@ from .change2task import build_change2task_case, modern_base
 from .dashboard import build_dashboard
 from .environment import ContainerRuntime, check_environment, ensure_clone
 from .fix_cases import (
+    FLAW_TAGS,
     Fallback,
     FixCase,
     StatementGenerator,
@@ -306,7 +307,7 @@ def _fix_cases(args: argparse.Namespace) -> int:
     judges = {model_id: llm_judge(model_id) for model_id in args.judge_model}
     inputs_dir = args.out / "inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
-    built = checked = eligible = modern_cases = failed = ready = 0
+    built = checked = eligible = flagged = modern_cases = failed = ready = 0
     for record in records:
         inputs, case = None, None
         try:
@@ -332,6 +333,7 @@ def _fix_cases(args: argparse.Namespace) -> int:
         if judges:
             judge_fix_case(case, judges)
         eligible += case.test_set_eligible
+        flagged += case.test_set_eligible and not FLAW_TAGS.isdisjoint(case.tags)
         (args.out / f"{case.case_id}.json").write_text(case.model_dump_json(indent=2))
     if runtime is None:
         sys.stdout.write(
@@ -339,11 +341,13 @@ def _fix_cases(args: argparse.Namespace) -> int:
             f" {failed} failed with an error; each PR's inputs are in {inputs_dir}\n"
         )
         return 0
+    note = (
+        f", {flagged} of them with a flaw tag (reported apart)" if args.judge_model else " (none without --judge-model)"
+    )
     sys.stdout.write(
         f"{len(records)} PRs: {built} became cases ({modern_cases} through Change2Task, {failed} failed with an error),"
         f" {checked} passed the reference and empty-patch check"
-        f" and were saved in {args.out}; {eligible} are eligible for the held-out test set"
-        f"{'' if args.judge_model else ' (none without --judge-model)'}\n"
+        f" and were saved in {args.out}; {eligible} are eligible for the held-out test set{note}\n"
     )
     return 0
 

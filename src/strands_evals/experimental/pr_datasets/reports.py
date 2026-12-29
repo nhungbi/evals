@@ -1,7 +1,7 @@
 """Reports per the plan's component 21, each split into the held-out test set and training.
 
-- **Fix:** pass rate (all tests pass) and mean partial-credit score, by tag, PR author type and how
-  the start state was built.
+- **Fix:** pass rate (all tests pass) and mean partial-credit score, overall and for clean cases (no
+  ``FLAW_TAGS`` tag), by tag, PR author type and how the start state was built.
 - **Review:** CorrectRate, recall, strict and judge-checked precision, for all kept comments and for
   defects only, and by criterion (FineCR's metrics, macro over cases).
 - **Address review:** solved rate, CorrectRate and mean RSR, by criterion; push-back cases on their own.
@@ -16,7 +16,7 @@ from typing import TypeVar
 from pydantic import BaseModel, Field, computed_field
 
 from .address_review import AddressCase, AddressGrade
-from .fix_cases import FixCase, FixGrade
+from .fix_cases import FLAW_TAGS, FixCase, FixGrade
 from .records import AuthorType
 from .review_cases import Grade, Score, Summary, summarize
 from .review_comments import Compliance, ReviewLabels
@@ -32,7 +32,10 @@ class Rate(BaseModel):
 
 
 class FixReport(BaseModel):
+    """``clean`` leaves out cases with a ``FLAW_TAGS`` tag, which ``overall`` counts."""
+
     overall: Rate
+    clean: Rate
     by_tag: dict[str, Rate] = Field(default_factory=dict)
     by_author: dict[str, Rate] = Field(default_factory=dict)
     by_construction: dict[str, Rate] = Field(default_factory=dict)
@@ -56,6 +59,7 @@ def fix_report(cases: Sequence[FixCase], grades: Mapping[str, FixGrade]) -> FixR
             by_tag[tag].append(item)
     return FixReport(
         overall=rate(graded),
+        clean=rate([item for item in graded if not FLAW_TAGS.intersection(item[0].tags)]),
         by_tag={k: rate(v) for k, v in sorted(by_tag.items())},
         by_author={k: rate(v) for k, v in _group(graded, lambda i: author_label(i[0].pr_author_type)).items()},
         by_construction={k: rate(v) for k, v in _group(graded, lambda i: i[0].construction).items()},

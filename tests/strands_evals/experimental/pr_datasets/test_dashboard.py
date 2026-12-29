@@ -85,7 +85,15 @@ def test_dashboard_shows_each_step_and_escapes_pr_text(tmp_path):
     bar = page[page.index('<header class="bar">') : page.index('<span class="name">')]
     assert '<div class="brand"' in bar and "<svg" in bar, "the UI's wordmark, not the plain-text fallback"
     assert 'class="theme-toggle"' in page
-    assert set(_data(page)["tag_meanings"]) == {"B2", "B2-private", "B3", "port", "leftover-hint"}
+    assert set(_data(page)["tag_meanings"]) == {
+        "B2",
+        "B2-private",
+        "B3",
+        "port",
+        "leftover-hint",
+        "underspecified",
+        "test-scope",
+    }
     assert 'id="tag-legend"' in page, "every quality tag on a row is explained"
     rows = {r["number"]: r for r in _data(page)["rows"]}
     steps = {s["name"]: s for s in rows[1]["steps"]}
@@ -129,7 +137,8 @@ def test_dashboard_reads_case_directories_and_screened_rounds(tmp_path):
         fail_to_pass=["t::f"],
         pass_to_pass=[],
         merged_at=NOW.isoformat(),
-        judge_verdicts=[JudgeVerdict(issue_clarity=0, test_scope=0)],
+        tags=["underspecified"],
+        judge_verdicts=[JudgeVerdict(issue_clarity=2, test_scope=0)],
     )
     leftover = fix.model_copy(
         update={
@@ -176,9 +185,12 @@ def test_dashboard_reads_case_directories_and_screened_rounds(tmp_path):
     )
 
     rows = {r["number"]: {s["name"]: s for s in r["steps"]} for r in data["rows"]}
-    assert (rows[1]["Fix case"]["status"], rows[1]["Fix case"]["summary"]) == ("done", "test-set eligible")
+    assert (rows[1]["Fix case"]["status"], rows[1]["Fix case"]["summary"]) == (
+        "done",
+        "test-set eligible, reported apart: underspecified",
+    ), "a judge's flag is a tag, not a drop"
     first = {f["label"]: f["value"] for f in rows[1]["Fix case"]["fields"]}
-    assert first["quality judges"] == ["judge: issue clarity 0, test scope 0"]
+    assert first["quality judges"] == ["judge: issue clarity 2, test scope 0"]
     assert first["fail-to-pass"] == ["1 test", "t::f"] and first["held-out test set"] == "eligible"
     second = rows[2]["Fix case"]
     assert (second["status"], second["summary"]) == ("train", "training only"), "a training case isn't unfinished"

@@ -42,7 +42,7 @@ from .environment import (
     spec_for,
     write_contexts,
 )
-from .judges import Judges, JudgeVerdict, judge_case, passes
+from .judges import FLAG_TAGS, Judges, JudgeVerdict, flag_tags, judge_case
 from .quality import (
     B2_PRIVATE,
     LEFTOVER_HINT,
@@ -101,6 +101,11 @@ _IMPORT_ERROR = re.compile(r"\s*(?:E\s+)?(?:ImportError|ModuleNotFoundError)\b")
 Construction = Literal["pre-merge", "patch-reversal", "code-mapping", "agent-reconstruction"]
 """How the start state was made: the PR's own pre-merge commit, or a Change2Task level (L1, L2, L3)."""
 
+FLAW_TAGS = frozenset({*FLAG_TAGS.values(), B2_PRIVATE})
+"""Tags for a case whose statement or tests may fail a correct fix. They don't move a case off the test
+side; reports show these cases apart, as SWE-rebench V2 compares its clean and B-tagged tasks. B3 isn't
+one, since ours flags any link, not only an essential one."""
+
 
 class FixCase(BaseModel):
     """One fix-from-issue case. The agent sees only ``agent_view()``: the case ID, statement and any interface hint.
@@ -147,8 +152,8 @@ class FixCase(BaseModel):
 
     @property
     def test_set_eligible(self) -> bool:
-        """Held-out test set: an issue statement, all judges pass, no private-name tests, not a port,
-        no leftover hints, not by Strandly.
+        """Held-out test set: an issue statement, every judge answered, not a port, no leftover hints,
+        not by Strandly. A ``FLAW_TAGS`` tag doesn't keep a case out; reports show it apart.
 
         Leaving out ``port`` cases is Kiro's rule: their statement links to the other SDK's change.
         """
@@ -159,8 +164,8 @@ class FixCase(BaseModel):
         """Why the case is training only; empty when it is eligible for the held-out test set."""
         blocked = {
             "generated statement": self.statement_source != "issue",
-            "not every judge passed": not passes(self.judge_verdicts, unanimous=True),
-            "tests use private names": B2_PRIVATE in self.tags,
+            "not judged": not self.judge_verdicts,
+            "a judge call failed": any(v.failed for v in self.judge_verdicts),
             "a port": PORT in self.tags,
             "a leftover hint": LEFTOVER_HINT in self.tags,
             "written by Strandly": self.pr_author_type == AuthorType.STRANDLY,
@@ -514,8 +519,9 @@ def _work_dir(work: Path, record: PullRequestRecord) -> Path:
 
 
 def judge_fix_case(case: FixCase, judges: Judges) -> FixCase:
-    """Add one verdict per judge to ``case`` (in place) and return it."""
+    """Add one verdict per judge to ``case`` (in place), tag what they flagged, and return it."""
     case.judge_verdicts = judge_case(case.problem_statement, case.source_patch, case.test_patch, judges)
+    case.tags = [t for t in case.tags if t not in FLAG_TAGS.values()] + flag_tags(case.judge_verdicts)
     return case
 
 

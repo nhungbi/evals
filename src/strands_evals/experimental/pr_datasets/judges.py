@@ -5,8 +5,8 @@ or a System One backend such as ``DecisionsAPIDecisionModel`` or ``SageMakerDeci
 also reports per-answer probabilities. Each judge sees the problem statement, the source patch and
 the test patch, as in SWE-rebench V2's "Verified-E" setup, and answers two questions on SWE-bench
 Verified's 0-3 scales. A case passes a judge when both answers are 0 or 1. An ``Uncertain`` answer
-fails it. The held-out test set needs every judge to pass the case; training cases can use
-``passes(unanimous=False)``, a majority.
+fails it. A question any judge fails tags the case (``flag_tags``: ``underspecified``, ``test-scope``)
+instead of dropping it, as SWE-rebench V2 tags its B1-B3 tasks, so reports can show such cases apart.
 
 This is adapted from Verified-E, not the same: Verified-E asks issue clarity only, with a few-shot
 example per level and a written explanation before the answer, and is scored against
@@ -71,6 +71,11 @@ QUESTIONS: dict[str, Question] = {
 
 PASSING_SCORE = 1
 
+UNDERSPECIFIED = "underspecified"
+TEST_SCOPE = "test-scope"
+FLAG_TAGS = {"issue_clarity": UNDERSPECIFIED, "test_scope": TEST_SCOPE}
+"""The tag for each question, set when a judge scores it 2 or 3 or is unsure."""
+
 
 class JudgeVerdict(BaseModel):
     """One judge's answers. A score is None when the judge answered ``Uncertain``.
@@ -91,6 +96,11 @@ class JudgeVerdict(BaseModel):
     @property
     def passed(self) -> bool:
         return all(score is not None and score <= PASSING_SCORE for score in (self.issue_clarity, self.test_scope))
+
+    @property
+    def failed(self) -> bool:
+        """The judge call raised, so this verdict judged nothing (``judge_case_async`` keeps the error)."""
+        return "error" in self.uncertain_reasons
 
 
 def llm_judge(model_id: str) -> DecisionModel:
@@ -166,11 +176,24 @@ def _verdict(name: str, result: DecisionResult) -> JudgeVerdict:
 
 
 def passes(verdicts: list[JudgeVerdict], unanimous: bool) -> bool:
-    """Unanimous for the held-out test set (highest precision in SWE-rebench V2), majority for training."""
+    """Whether every judge (``unanimous``, SWE-rebench V2's highest-precision setting) or most judges passed."""
     if not verdicts:
         return False
     passed = sum(v.passed for v in verdicts)
     return passed == len(verdicts) if unanimous else passed * 2 > len(verdicts)
+
+
+def flag_tags(verdicts: list[JudgeVerdict]) -> list[str]:
+    """Tags for the questions any judge flagged, as SWE-bench Verified keeps the most severe of three labels.
+
+    A failed call judged nothing, so it flags nothing; ``FixCase.test_set_blockers`` holds such a case back.
+    """
+    flagged = []
+    for question, tag in FLAG_TAGS.items():
+        scores = [getattr(v, question) for v in verdicts if not v.failed]
+        if any(score is None or score > PASSING_SCORE for score in scores):
+            flagged.append(tag)
+    return flagged
 
 
 class HumanLabel(BaseModel):

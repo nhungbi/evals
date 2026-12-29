@@ -263,17 +263,32 @@ def test_agent_view_is_the_allowlist():
 
 def test_test_set_eligibility():
     ok = [JudgeVerdict(issue_clarity=0, test_scope=1)] * 3
+    flagged = [JudgeVerdict(issue_clarity=2, test_scope=0), *ok[:2]]
+    failed = [JudgeVerdict(issue_clarity=None, test_scope=None, uncertain_reasons={"error": "throttled"}), *ok[:2]]
 
     assert _case(judge_verdicts=ok).test_set_eligible
-    assert not _case().test_set_eligible
+    assert _case().test_set_blockers == ["not judged"]
+    assert _case(judge_verdicts=failed).test_set_blockers == ["a judge call failed"]
+    assert _case(judge_verdicts=flagged, tags=["underspecified"]).test_set_eligible, "a flag is a tag, not a drop"
+    assert _case(judge_verdicts=ok, tags=["B2", "B2-private"]).test_set_eligible
     assert not _case(judge_verdicts=ok, statement_source="generated").test_set_eligible
-    assert not _case(judge_verdicts=ok, tags=["B2", "B2-private"]).test_set_eligible
     assert not _case(judge_verdicts=ok, tags=["port"]).test_set_eligible
     assert not _case(judge_verdicts=ok, pr_author_type=AuthorType.STRANDLY).test_set_eligible
     assert not _case(judge_verdicts=ok, tags=["leftover-hint"]).test_set_eligible
     assert _case(judge_verdicts=ok, tags=["B2", "B3"]).test_set_eligible
     assert fc.case_id("o/r", 5) == fc.case_id("o/r", 5) != fc.case_id("o/r", 6)
     assert fc.case_id("o/r", 5).startswith("task_")
+
+
+def test_judging_tags_what_any_judge_flagged(monkeypatch):
+    verdicts = [JudgeVerdict(issue_clarity=0, test_scope=3), JudgeVerdict(issue_clarity=1, test_scope=0)]
+    monkeypatch.setattr(fc, "judge_case", lambda statement, source, tests, judges: verdicts)
+    case = _case(tags=["B3", "underspecified"])
+
+    fc.judge_fix_case(case, {})
+
+    assert case.tags == ["B3", "test-scope"], "judging again replaces the old flags"
+    assert case.test_set_eligible
 
 
 @pytest.fixture
