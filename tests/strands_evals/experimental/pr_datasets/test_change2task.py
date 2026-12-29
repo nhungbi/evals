@@ -1,8 +1,4 @@
-"""Change2Task fallback tests.
-
-Tests marked "Ported from Change2Task" restate tests from ``microsoft/RepoLaunch`` (branch
-``change2task``, ``tests/test_change2task_workflow.py``, v0.3.0, MIT) against this module's API.
-"""
+"""Change2Task fallback tests."""
 
 import subprocess
 from datetime import datetime, timezone
@@ -17,17 +13,6 @@ from strands_evals.experimental.pr_datasets.quality import Interface, find_lefto
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
-
-# The released tests' fixture patch.
-PATCH = """\
-diff --git a/app.py b/app.py
-index 1111111..2222222 100644
---- a/app.py
-+++ b/app.py
-@@ -1 +1 @@
--STATE = "bug"
-+STATE = "fixed"
-"""
 
 START = 'def greet(name):\n    return "hi " + name\n'
 MERGED = 'def greet(name, loud=False):\n    if loud:\n        return "HI " + name.upper()\n    return "hi " + name\n'
@@ -90,129 +75,448 @@ class FakeRuntime:
         return f"sha256:{len(tag)}"
 
 
-# --- Ported from Change2Task -----------------------------------------------------------------
+# --- Fidelity ---------------------------------------------------------------------------------
 
 
-def test_fidelity_uses_paper_weights_and_forward_restoration():
-    """Ported from Change2Task."""
-    report = c2t.compare_profiles(c2t.patch_profile(PATCH, 1, 2), c2t.patch_profile(PATCH, 1, 2))
-    assert report.weighted_score == pytest.approx(1.0)
+def _profile(files=4, hunks=6, lines=20, symbols=2, targets=2, regressions=8):
+    return c2t.ChangeProfile(
+        files=files,
+        hunks=hunks,
+        changed_lines=lines,
+        symbols=symbols,
+        target_checks=targets,
+        regression_checks=regressions,
+    )
+
+
+def test_fidelity_weights_put_76_percent_on_the_implementation():
+    weights = c2t.FIDELITY_WEIGHTS
+    assert sum(weights.values()) == pytest.approx(1.0)
+    assert sum(weights[k] for k in ("files", "hunks", "changed_lines", "symbols")) == pytest.approx(0.76)
+    assert weights["target_checks"] == weights["regression_checks"] == pytest.approx(0.12)
+
+
+def test_fidelity_worked_example():
+    """Hunks 4 against 6, lines 30 against 20, symbols 1 against 2; the rest equal."""
+    report = c2t.compare_profiles(_profile(), _profile(hunks=4, lines=30, symbols=1))
+    assert report.components == pytest.approx(
+        {"files": 1.0, "hunks": 2 / 3, "changed_lines": 2 / 3, "symbols": 0.5, "target_checks": 1.0,
+         "regression_checks": 1.0}
+    )  # fmt: skip
+    expected = 0.18 * 1 + 0.20 * (2 / 3) + 0.28 * (2 / 3) + 0.10 * 0.5 + 0.12 * 1 + 0.12 * 1
+    assert report.weighted_score == pytest.approx(expected) and expected == pytest.approx(0.79)
+    assert report.directional_ratios["hunks"] == pytest.approx(2 / 3)
+    assert report.directional_ratios["changed_lines"] == 1.5
     assert report.passed
-    assert c2t.FIDELITY_WEIGHTS == {
-        "files": 0.18,
-        "hunks": 0.20,
-        "changed_lines": 0.28,
-        "symbols": 0.10,
-        "target_checks": 0.12,
-        "regression_checks": 0.12,
-    }
 
 
-def test_fidelity_gate_uses_directional_scope_ratios():
-    """Ported from Change2Task."""
-    source = c2t.ChangeProfile(files=1, hunks=1, changed_lines=10, symbols=1, target_checks=1, regression_checks=4)
-    expanded_but_allowed = source.model_copy(update={"files": 3, "changed_lines": 24})
-    allowed = c2t.compare_profiles(source, expanded_but_allowed)
-    assert allowed.components["changed_lines"] < 0.5
-    assert allowed.directional_ratios["changed_lines"] == 2.4
-    assert allowed.passed
-
-    overexpanded = c2t.compare_profiles(source, expanded_but_allowed.model_copy(update={"changed_lines": 26}))
-    assert not overexpanded.passed
-    assert "line_scale_above_2.50" in overexpanded.failure_tags
+def test_fidelity_scores_one_when_both_counts_are_zero_and_skips_gates_on_a_zero_source():
+    report = c2t.compare_profiles(_profile(symbols=0, targets=0), _profile(symbols=0, targets=3))
+    assert report.components["symbols"] == 1.0 and report.components["target_checks"] == 0.0
+    assert report.directional_ratios["symbols"] is None and report.directional_ratios["target_checks"] is None
 
 
-def test_scope_is_source_only():
-    """Ported from Change2Task (the construction half of test_scope_contracts_are_family_specific)."""
-    assert c2t.forbidden_paths(["app.py"], ["app.py"]) == []
-    assert c2t.forbidden_paths(["tests/test_app.py"], ["**"]) == ["tests/test_app.py"]
+@pytest.mark.parametrize(
+    "restoration, tag",
+    [
+        (_profile(files=2, hunks=3, lines=10, symbols=1, targets=1), "fidelity_below_0.65"),
+        (_profile(files=1), "file_scope_below_0.50"),
+        (_profile(hunks=2), "hunk_scope_below_0.50"),
+        (_profile(lines=9), "line_scope_below_0.50"),
+        (_profile(lines=51), "line_scale_above_2.50"),
+        (_profile(regressions=1), "regression_ratio_below_0.25"),
+    ],
+)
+def test_each_fidelity_gate(restoration, tag):
+    report = c2t.compare_profiles(_profile(), restoration)
+    assert tag in report.failure_tags and not report.passed
 
 
-def test_scope_preserves_dot_prefixes_and_rejects_non_local_paths():
-    """Ported from Change2Task."""
-    for path in [".github/workflows/job.yml", "./.git/config", "../app.py", "/app.py"]:
-        assert c2t.forbidden_paths([path], ["**"]), path
-    assert c2t.forbidden_paths(["./src/.config.py"], ["**"]) == []
+def test_fidelity_gates_hold_at_their_bounds():
+    """Half the files, hunks and lines, a quarter of the regressions and 2.5 times the lines all pass the gates."""
+    for restoration in (_profile(files=2, hunks=3, lines=10), _profile(lines=50), _profile(regressions=2)):
+        tags = c2t.compare_profiles(_profile(), restoration).failure_tags
+        assert not [t for t in tags if not t.startswith("fidelity")], restoration
 
 
-def test_mapping_only_selects_local_regular_files(tmp_path):
-    """Ported from Change2Task."""
-    root = tmp_path / "checkout"
-    root.mkdir()
-    outside = tmp_path / "outside.py"
-    outside.write_text("x = 1\n")
-    (root / "linked.py").symlink_to(outside)
-    for path in ["../outside.py", str(outside), "linked.py"]:
-        assert c2t.resolve_path(root, path) is None
-    moved = root / "src/lib"
-    moved.mkdir(parents=True)
-    (moved / "linked.py").symlink_to(outside)
-    assert c2t.resolve_path(root, "lib/linked.py") is None
-    (moved / "[id].py").touch()
-    assert c2t.resolve_path(root.resolve(), "lib/[id].py") == (moved / "[id].py").resolve()
+def test_a_close_match_in_one_dimension_does_not_hide_a_large_gap_in_another():
+    """Lines grow 2.6 times while everything else matches, so the score passes but the line gate doesn't."""
+    report = c2t.compare_profiles(_profile(lines=10), _profile(lines=26))
+    assert report.weighted_score >= c2t.MIN_FIDELITY and report.failure_tags == ["line_scale_above_2.50"]
 
 
-def test_challenge_requires_every_target_check_to_fail():
-    """Ported from Change2Task: a test that still passes on the task state is not a target check."""
-    healthy = [{"t::behavior": "passed", "t::still_passing": "passed"}] * 4
-    challenge = [{"t::behavior": "failed", "t::still_passing": "passed"}] * 2
-    assert c2t.lifecycle_checks(challenge, healthy) == (["t::behavior"], ["t::still_passing"])
-    assert c2t.lifecycle_checks([{"t::still_passing": "passed"}] * 2, healthy[:1])[0] == []
+def test_size_problems_leave_out_fidelity_and_regressions():
+    restoration = _profile(lines=60, symbols=0, targets=0, regressions=0)
+    assert c2t.size_problems(_profile(), restoration) == ["line_scale_above_2.50"]
 
 
-def test_untracked_source_files_are_included_in_candidate_diff(tmp_path):
-    """Ported from Change2Task: new files, including under .github, appear in the candidate's diff."""
+def test_patch_profile_counts_and_finds_symbols_across_languages():
+    patch = (
+        "diff --git a/svc/run.py b/svc/run.py\n--- a/svc/run.py\n+++ b/svc/run.py\n"
+        "@@ -10,3 +10,4 @@ class Runner:\n     ctx\n-    limit = 3\n+    limit = 5\n"
+        "+    async def stop(self):\n     ctx\n"
+        "@@ -40 +41 @@ def helper():\n-    return 1\n+    return 2\n"
+        "diff --git a/web/a.ts b/web/a.ts\n--- a/web/a.ts\n+++ b/web/a.ts\n"
+        "@@ -1 +1 @@\n-export function oldName(x: number) {\n+export default function newName(x: number) {\n"
+        "diff --git a/srv/s.go b/srv/s.go\n--- a/srv/s.go\n+++ b/srv/s.go\n"
+        "@@ -5 +5,2 @@ type Server struct {\n-\tport int\n+\tport int\n+func (s *Server) Close() error {\n"
+        "diff --git a/core/lib.rs b/core/lib.rs\n--- a/core/lib.rs\n+++ b/core/lib.rs\n"
+        "@@ -1 +1 @@\n-pub(crate) fn parse() {}\n+impl<T> Parser<T> {}\n"
+        "diff --git a/App.java b/App.java\n--- a/App.java\n+++ b/App.java\n"
+        "@@ -3 +3 @@ public class App {\n-    public static void main(String[] args) {\n+    private int count;\n"
+        "diff --git a/logo.png b/logo.png\nnew file mode 100644\nBinary files /dev/null and b/logo.png differ\n"
+    )
+    profile = c2t.patch_profile(patch, target_checks=1, regression_checks=6)
+    assert (profile.files, profile.hunks, profile.changed_lines) == (6, 6, 14)
+    assert profile.symbol_names == [
+        "App", "Close", "Parser", "Runner", "Server", "helper", "main", "newName", "oldName", "parse", "stop"
+    ]  # fmt: skip
+    assert profile.symbols == 11 and (profile.target_checks, profile.regression_checks) == (1, 6)
+
+
+def test_patch_profile_does_not_read_prose_or_calls_as_definitions():
+    patch = (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@\n"
+        "-    Build the class name from the type of x.\n-    return type(x)\n"
+        "+    function_name = implement_it()\n+    # def not_this()\n"
+    )
+    assert c2t.patch_profile(patch).symbol_names == []
+
+
+# --- Scope ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "tests/test_app.py",
+        "pkg/test/helpers.py",
+        "src/stores/test_store/store.py",
+        "app/tests_integ/run.py",
+        "web/__tests__/a.js",
+        "spec/models/user_spec.rb",
+        "src/foo_test.go",
+        "src/foo_test.py",
+        "web/src/button.test.tsx",
+        "web/src/api.spec.js",
+        "src/main/java/AppTest.java",
+        "src/main/java/TestApp.java",
+        "conftest.py",
+        "test_root.py",
+    ],
+)
+def test_change2task_test_files(path):
+    assert c2t.is_change2task_test_file(path)
+
+
+@pytest.mark.parametrize(
+    "path", ["", "src/app.py", "src/latest.py", "src/attest/check.py", "src/contest.py", "docs/testing.md", "Test.java"]
+)
+def test_change2task_non_test_files(path):
+    assert not c2t.is_change2task_test_file(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "/etc/app.py",
+        "../app.py",
+        "src/../../app.py",
+        ".git/config",
+        "./.git/HEAD",
+        "vendor/lib/.git/config",
+        ".github/workflows/ci.yml",
+        ".DS_Store",
+        "src/.DS_Store",
+        "src/__pycache__/a.cpython-312.pyc",
+        "uv.lock",
+        "web/package-lock.json",
+        "pyproject.toml",
+        "svc/go.mod",
+        "tests/test_app.py",
+        "src/foo_test.go",
+        "web/__tests__/a.js",
+    ],
+)
+def test_forbidden_paths(path):
+    assert c2t.forbidden_paths([path], ["**"]) != []
+
+
+def test_allowed_paths_keep_dot_files_and_normalize():
+    assert c2t.forbidden_paths(["src/app.py", "./src/.hidden.py", "src/x/../y.py", "src/attest/a.py"], ["**"]) == []
+
+
+def test_forbidden_paths_are_normalized_sorted_and_unique():
+    changed = ["./web/yarn.lock", "src/tests/a.py", "web/yarn.lock", "src/ok.py"]
+    assert c2t.forbidden_paths(changed, ["**"]) == ["src/tests/a.py", "web/yarn.lock"]
+
+
+def test_paths_outside_the_allowed_globs_are_forbidden():
+    changed = ["pkg/a.py", "pkg/deep/b.py", "other/c.py", "setup_tools.py"]
+    assert c2t.forbidden_paths(changed, ["pkg/*"]) == ["other/c.py", "setup_tools.py"]
+    assert c2t.forbidden_paths(["svc/run.py"], ["svc/run.py"]) == []
+
+
+# --- Lifecycle and candidates -----------------------------------------------------------------
+
+
+def test_a_target_check_fails_in_every_task_state_run():
+    healthy = [{"m::gone": "passed", "m::flaky": "passed", "m::kept": "passed", "m::broken": "failed"}] * 4
+    challenge = [
+        {"m::gone": "failed", "m::flaky": "failed", "m::kept": "passed", "m::broken": "failed"},
+        {"m::gone": "failed", "m::flaky": "passed", "m::kept": "passed", "m::broken": "failed"},
+    ]
+    assert c2t.lifecycle_checks(challenge, healthy) == (["m::gone"], ["m::kept"])
+
+
+def test_a_candidate_lists_new_files_including_protected_ones(tmp_path):
     tree = tmp_path / "tree"
     tree.mkdir()
-    (tree / "existing.py").write_text("VALUE = 1\n")
+    (tree / "core.py").write_text("LIMIT = 3\n")
 
     def make(repo: Path) -> None:
-        (repo / "new_module.py").write_text("VALUE = 2\n")
+        (repo / "extra").mkdir()
+        (repo / "extra" / "plugin.py").write_text("ENABLED = True\n")
         (repo / ".github").mkdir()
-        (repo / ".github" / "测试.yml").touch()
+        (repo / ".github" / "ci-é.yml").write_text("on: push\n")
 
     candidate = c2t._make_candidate(tree, "agent-reconstruction", make)
     assert not isinstance(candidate, str)
-    assert "new_module.py" in candidate.changed_files
-    assert any(p.startswith(".github/") for p in candidate.changed_files)
+    assert sorted(candidate.changed_files) == [".github/ci-é.yml", "extra/plugin.py"]
     assert "new file mode" in candidate.task_patch and "deleted file mode" in candidate.restore_patch
-    assert c2t.forbidden_paths(candidate.changed_files, ["**"]) == [".github/测试.yml"]
+    assert c2t.forbidden_paths(candidate.changed_files, ["**"]) == [".github/ci-é.yml"]
 
 
-# --- Behaviour checked against the released code on its public task pairs ----------------------
+# --- L1 and L2 --------------------------------------------------------------------------------
 
 
-def test_l2_groups_follow_the_released_rules():
-    hunk = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,3 +1,3 @@ def f():\n"
-    groups, error = c2t.eligible_groups(hunk + " ctx\n-old\n+new\n ctx\n")
-    assert error == "" and groups == [c2t.EditGroup("a.py", "new\n", "old\n", "def f():")]
-    assert c2t.eligible_groups(hunk + " ctx\n+added\n ctx\n")[1] == "pure additions/deletions are outside Level 2"
-    assert c2t.eligible_groups(hunk + "-import os\n+import sys\n ctx\n")[1].startswith("import-only")
-    added_file = "diff --git a/b.py b/b.py\nnew file mode 100644\n--- /dev/null\n+++ b/b.py\n@@ -0,0 +1 @@\n+x\n"
-    assert c2t.eligible_groups(added_file)[1].startswith("pure file additions")
-    test_file = "diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ b/tests/test_a.py\n"
-    assert c2t.eligible_groups(test_file + "@@ -1 +1 @@\n-a\n+b\n") == ([], "")
+def _repo(root: Path, files: dict[str, str]) -> Path:
+    """A committed git repo with ``files``."""
+    root.mkdir(parents=True)
+    _git(root, "init", "-q")
+    for path, text in files.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text)
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base")
+    return root
 
 
-def test_replace_unique_exact_then_indentation_normalized():
-    before, after = "def f(x=1):\n    pass\n", "def f():\n"
-    assert c2t.replace_unique("head\n" + before + "tail\n", before, after) == "head\ndef f():\ntail\n"
-    moved = "class A:\n    def f(x=1):\n        pass\n"
-    assert c2t.replace_unique(moved, before, after) == "class A:\n    def f():\n"
-    assert c2t.replace_unique(moved + moved, before, after) is None
-    assert c2t.replace_unique("nothing\n", before, after) is None
+def _diff(root: Path, before: dict[str, str], after: dict[str, str | None]) -> str:
+    """The git diff that turns ``before`` into ``after`` (None deletes a file)."""
+    repo = _repo(root, before)
+    for path, text in after.items():
+        target = repo / path
+        if text is None:
+            target.unlink()
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+    _git(repo, "add", "-A")
+    return subprocess.run(
+        ["git", "-C", str(repo), "diff", "--cached", "--binary"], check=True, capture_output=True, text=True
+    ).stdout
 
 
-def test_patch_profile_counts_names_from_headers_and_changed_lines():
-    patch = (
-        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@ class A:\n-    x = 1\n+    x = 2\n"
-        "+    def run(self):\n"
+def test_patch_reversal_undoes_the_pr_and_fails_cleanly_when_it_cannot(tmp_path):
+    before = {"calc.py": "def total(xs):\n    return sum(xs)\n", "util.py": "A = 1\n"}
+    after = {"calc.py": "def total(xs, start=0):\n    return sum(xs, start)\n", "util.py": "A = 2\n"}
+    patch = _diff(tmp_path / "pr", before, after)
+    repo = _repo(tmp_path / "modern", after)
+
+    assert c2t.patch_reversal(repo, patch) is None
+    assert (repo / "calc.py").read_text() == before["calc.py"] and (repo / "util.py").read_text() == "A = 1\n"
+
+    (repo / "calc.py").write_text(after["calc.py"])
+    reason = c2t.patch_reversal(repo, patch)
+    assert reason and reason.startswith("the source patch doesn't apply in reverse")
+    assert (repo / "calc.py").read_text() == after["calc.py"], "nothing is applied when one file fails"
+
+
+PR_BEFORE = "def area(w, h):\n    return w * h\n"
+PR_AFTER = "def area(w, h, scale=1):\n    size = w * h\n    return size * scale\n"
+
+
+def test_code_mapping_puts_the_removed_block_back_at_an_exact_match(tmp_path):
+    patch = _diff(tmp_path / "pr", {"geo.py": PR_BEFORE}, {"geo.py": PR_AFTER})
+    modern = "import math\n\n\n" + PR_AFTER + "\n\ndef perimeter(w, h):\n    return 2 * (w + h)\n"
+    repo = _repo(tmp_path / "modern", {"geo.py": modern})
+
+    assert c2t.code_mapping(repo, patch) is None
+    assert (repo / "geo.py").read_text() == modern.replace(PR_AFTER, PR_BEFORE)
+
+
+def test_code_mapping_normalizes_indentation_and_reindents_the_removed_block(tmp_path):
+    before = "def area(w, h):\n    if w < 0:\n        raise ValueError\n    return w * h\n"
+    after = "def area(w, h):\n    check(w)\n    return w * h\n"
+    patch = _diff(tmp_path / "pr", {"geo.py": before}, {"geo.py": after})
+    modern = "class Shape:\n    def area(w, h):\n        check(w)\n        return w * h\n"
+    repo = _repo(tmp_path / "modern", {"geo.py": modern})
+
+    assert c2t.code_mapping(repo, patch) is None
+    assert (repo / "geo.py").read_text() == (
+        "class Shape:\n    def area(w, h):\n        if w < 0:\n            raise ValueError\n        return w * h\n"
     )
-    profile = c2t.patch_profile(patch, target_checks=2)
-    assert (profile.files, profile.hunks, profile.changed_lines, profile.symbol_names) == (1, 1, 3, ["A", "run"])
 
 
-# --- Kiro's additions -----------------------------------------------------------------------
+def test_code_mapping_maps_every_pair_in_a_hunk(tmp_path):
+    before = "a = 1\nb = 2\nc = 3\nd = 4\n"
+    after = "a = 10\nb = 2\nc = 30\nd = 4\n"
+    patch = _diff(tmp_path / "pr", {"v.py": before}, {"v.py": after})
+    assert len(c2t.parse_patch(patch)[0].hunks) == 1
+    repo = _repo(tmp_path / "modern", {"v.py": "x = 0\n" + after})
+
+    assert c2t.code_mapping(repo, patch) is None
+    assert (repo / "v.py").read_text() == "x = 0\n" + before
+
+
+def test_code_mapping_refuses_a_block_that_occurs_twice_or_not_at_all(tmp_path):
+    patch = _diff(tmp_path / "pr", {"geo.py": PR_BEFORE}, {"geo.py": PR_AFTER})
+    twice = "class A:\n" + "".join("    " + line for line in PR_AFTER.splitlines(True))
+    twice += "\n\nclass B:\n" + "".join("        " + line for line in PR_AFTER.splitlines(True))
+    repo = _repo(tmp_path / "twice", {"geo.py": twice})
+    reason = c2t.code_mapping(repo, patch)
+    assert reason == "geo.py, hunk 1: the added lines occur 2 times in the file"
+    assert (repo / "geo.py").read_text() == twice
+
+    gone = _repo(tmp_path / "gone", {"geo.py": "def area(w, h):\n    return w * h * 2\n"})
+    assert "aren't in the file" in (c2t.code_mapping(gone, patch) or "")
+
+
+def test_code_mapping_writes_nothing_unless_every_pair_maps(tmp_path):
+    before = {"a.py": "X = 1\n", "b.py": "Y = 1\n"}
+    after = {"a.py": "X = 2\n", "b.py": "Y = 2\n"}
+    patch = _diff(tmp_path / "pr", before, after)
+    repo = _repo(tmp_path / "modern", {"a.py": "X = 2\n", "b.py": "Y = 3\n"})
+
+    assert (c2t.code_mapping(repo, patch) or "").startswith("b.py, hunk 1:")
+    assert (repo / "a.py").read_text() == "X = 2\n"
+
+
+@pytest.mark.parametrize(
+    "before, after, reason",
+    [
+        ("a = 1\nb = 2\n", "a = 1\nnew = 0\nb = 2\n", "pure additions or deletions are outside L2 (m.py, hunk 1)"),
+        ("a = 1\nold = 0\nb = 2\n", "a = 1\nb = 2\n", "pure additions or deletions are outside L2 (m.py, hunk 1)"),
+        ("import os\n\nX = 1\n", "import sys\n\nX = 1\n", "import-only changes are outside L2 (m.py, hunk 1)"),
+        (
+            "from pkg import (\n    alpha,\n    beta,\n)\nX = 1\n",
+            "from pkg import (\n    alpha,\n    gamma,\n)\nX = 1\n",
+            "import-only changes are outside L2 (m.py, hunk 1)",
+        ),
+    ],
+)
+def test_code_mapping_leaves_unpaired_and_import_only_changes_to_l3(tmp_path, before, after, reason):
+    patch = _diff(tmp_path / "pr", {"m.py": before}, {"m.py": after})
+    repo = _repo(tmp_path / "modern", {"m.py": after})
+    assert c2t.code_mapping(repo, patch) == reason
+
+
+def test_code_mapping_treats_go_and_rust_imports_as_imports(tmp_path):
+    go = 'diff --git a/m.go b/m.go\n--- a/m.go\n+++ b/m.go\n@@ -1,4 +1,4 @@\n import (\n-\t"fmt"\n+\t"log"\n )\n \n'
+    rust = (
+        "diff --git a/m.rs b/m.rs\n--- a/m.rs\n+++ b/m.rs\n@@ -1 +1 @@\n-use std::io;\n+use std::fmt::{self, Write};\n"
+    )
+    repo = _repo(tmp_path / "modern", {"m.go": 'import (\n\t"log"\n)\n\n', "m.rs": "use std::fmt::{self, Write};\n"})
+    assert c2t.code_mapping(repo, go) == "import-only changes are outside L2 (m.go, hunk 1)"
+    assert c2t.code_mapping(repo, rust) == "import-only changes are outside L2 (m.rs, hunk 1)"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "diff --git a/new.py b/new.py\nnew file mode 100644\n--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+N = 1\n",
+        "diff --git a/old.py b/old.py\ndeleted file mode 100644\n--- a/old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-O = 1\n",
+        "diff --git a/pkg/__init__.py b/pkg/__init__.py\nnew file mode 100644\nindex 0000000..e69de29\n",
+        "diff --git a/gone.py b/gone.py\ndeleted file mode 100644\nindex e69de29..0000000\n",
+        "diff --git a/logo.png b/logo.png\nnew file mode 100644\nBinary files /dev/null and b/logo.png differ\n",
+    ],
+)
+def test_code_mapping_leaves_file_additions_and_deletions_to_l3(tmp_path, extra):
+    edit = "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n@@ -1 +1 @@\n-X = 1\n+X = 2\n"
+    repo = _repo(tmp_path / "modern", {"m.py": "X = 2\n"})
+    reason = c2t.code_mapping(repo, edit + extra)
+    assert reason and reason.startswith("file additions or deletions are outside L2 (")
+    assert (repo / "m.py").read_text() == "X = 2\n"
+
+
+def test_code_mapping_skips_test_files(tmp_path):
+    before = {"src/m.py": "X = 1\n", "tests/test_m.py": "def test_x():\n    pass\n"}
+    after = {"src/m.py": "X = 2\n", "tests/test_m.py": "def test_x():\n    assert True\n"}
+    patch = _diff(tmp_path / "pr", before, after)
+    repo = _repo(tmp_path / "modern", {"src/m.py": "X = 2\n", "tests/test_m.py": "changed since\n"})
+
+    assert c2t.code_mapping(repo, patch) is None
+    assert (repo / "src/m.py").read_text() == "X = 1\n" and (repo / "tests/test_m.py").read_text() == "changed since\n"
+
+    tests_only = _diff(tmp_path / "pr2", {"tests/test_m.py": "a\n"}, {"tests/test_m.py": "b\n"})
+    assert c2t.code_mapping(repo, tests_only) == "no source change to map"
+
+
+def test_code_mapping_finds_a_moved_file_by_name_under_a_same_named_parent(tmp_path):
+    patch = _diff(tmp_path / "pr", {"src/shapes/geo.py": PR_BEFORE}, {"src/shapes/geo.py": PR_AFTER})
+    repo = _repo(tmp_path / "modern", {"lib/v2/shapes/geo.py": PR_AFTER, "lib/other/geo.py": PR_AFTER})
+
+    assert c2t.code_mapping(repo, patch) is None
+    assert (repo / "lib/v2/shapes/geo.py").read_text() == PR_BEFORE
+    assert (repo / "lib/other/geo.py").read_text() == PR_AFTER
+
+
+def test_code_mapping_fails_when_a_moved_file_is_ambiguous_or_cannot_be_found(tmp_path):
+    patch = _diff(tmp_path / "pr", {"src/shapes/geo.py": PR_BEFORE}, {"src/shapes/geo.py": PR_AFTER})
+    two = _repo(tmp_path / "two", {"a/shapes/geo.py": PR_AFTER, "b/shapes/geo.py": PR_AFTER})
+    assert c2t.code_mapping(two, patch) == "can't resolve src/shapes/geo.py on the modern base"
+
+    root_patch = _diff(tmp_path / "pr2", {"geo.py": PR_BEFORE}, {"geo.py": PR_AFTER})
+    moved_root = _repo(tmp_path / "root", {"pkg/geo.py": PR_AFTER})
+    assert c2t.code_mapping(moved_root, root_patch) == "can't resolve geo.py on the modern base"
+
+
+PR_DIFF_BODY = (
+    "@@ -1,2 +1,3 @@\n-def area(w, h):\n-    return w * h\n+def area(w, h, scale=1):\n+    size = w * h\n"
+    "+    return size * scale\n"
+)
+
+
+def test_code_mapping_only_edits_regular_files_inside_the_repo(tmp_path):
+    outside = tmp_path / "outside.py"
+    outside.write_text(PR_AFTER)
+    repo = _repo(tmp_path / "modern", {"README": "x\n"})
+    (repo / "geo.py").symlink_to(outside)
+    (repo / "lib" / "shapes").mkdir(parents=True)
+    (repo / "lib" / "shapes" / "geo.py").symlink_to(outside)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "links")
+    for path in ("geo.py", "src/shapes/geo.py", "../outside.py", "/etc/shapes/geo.py"):
+        patch = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n" + PR_DIFF_BODY
+        assert c2t.code_mapping(repo, patch) == f"can't resolve {path} on the modern base", path
+    assert outside.read_text() == PR_AFTER
+
+
+def test_code_mapping_finds_a_file_whose_name_has_glob_characters(tmp_path):
+    path = "routes/[id]/page.ts"
+    patch = f"diff --git a/app/{path} b/app/{path}\n--- a/app/{path}\n+++ b/app/{path}\n@@ -1 +1 @@\n-old()\n+fresh()\n"
+    repo = _repo(tmp_path / "modern", {f"web/{path}": "fresh()\n"})
+    assert c2t.code_mapping(repo, patch) is None
+    assert (repo / "web" / path).read_text() == "old()\n"
+
+
+def test_code_mapping_keeps_crlf_endings_and_a_missing_final_newline(tmp_path):
+    repo = _repo(tmp_path / "modern", {"README": "x\n"})
+    (repo / "crlf.py").write_bytes(b"A = 2\r\nB = 0\r\n")
+    (repo / "eof.py").write_bytes(b"B = 0\nA = 2")
+    crlf = "diff --git a/crlf.py b/crlf.py\n--- a/crlf.py\n+++ b/crlf.py\n@@ -1 +1 @@\n-A = 1\n+A = 2\n"
+    eof = (
+        "diff --git a/eof.py b/eof.py\n--- a/eof.py\n+++ b/eof.py\n@@ -2 +2 @@\n-A = 1\n"
+        "\\ No newline at end of file\n+A = 2\n\\ No newline at end of file\n"
+    )
+    assert c2t.code_mapping(repo, crlf + eof) is None
+    assert (repo / "crlf.py").read_bytes() == b"A = 1\r\nB = 0\r\n"
+    assert (repo / "eof.py").read_bytes() == b"B = 0\nA = 1"
+
+
+# --- Building cases -------------------------------------------------------------------------
 
 
 def test_lifecycle_does_not_count_errors_as_failures():
@@ -365,18 +669,6 @@ def test_build_fix_case_uses_the_fallback_when_tests_do_not_run(moved_clone, tmp
     runtime = FakeRuntime([None] * 4)
     assert fc.build_fix_case(_record(merge), tmp_path / "c", tmp_path / "w", runtime, fallback=fallback) is None
     assert calls == [(5, "Loud\n\nAdd loud", "issue")]
-
-
-def test_new_or_deleted_files_without_hunks_put_a_pr_outside_l2():
-    edit = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n"
-    new_empty = "diff --git a/pkg/__init__.py b/pkg/__init__.py\nnew file mode 100644\nindex 0000000..e69de29\n"
-    deleted_empty = "diff --git a/old.py b/old.py\ndeleted file mode 100644\nindex e69de29..0000000\n"
-    new_binary = (
-        "diff --git a/i.png b/i.png\nnew file mode 100644\nindex 0000000..1\n"
-        "Binary files /dev/null and b/i.png differ\n"
-    )
-    for extra in (new_empty, deleted_empty, new_binary):
-        assert c2t.eligible_groups(edit + extra)[1] == "pure file additions/deletions are outside Level 2"
 
 
 def test_package_dir_at(moved_clone):

@@ -1,28 +1,30 @@
 """Change2Task fallback: undo a merged PR on a modern base instead of starting at its pre-merge commit.
 
-Used when the pre-merge commit no longer builds or runs its tests. Follows Change2Task (arXiv
-2607.28591) and its released code (``microsoft/RepoLaunch``, branch ``change2task``, v0.3.0,
-MIT); functions ported from it say so. A modern base ``H`` (frozen once per run, by default the
-default branch head) gets a task patch ``D`` that removes the PR's behavior, giving the task
-state ``C``. The restoration patch ``G`` is the inverse of ``D`` and is the case's reference fix.
-``D`` comes from the first level that yields an accepted candidate:
+Used when the pre-merge commit no longer builds or runs its tests. The method and its published
+parameters follow Change2Task (Qi et al., arXiv 2607.28591); this implementation is written from the
+paper. A modern base ``H`` (frozen once per run, by default the default branch head) gets a task
+patch ``D`` that removes the PR's behavior, giving the task state ``C``. The restoration patch ``G``
+is the inverse of ``D`` and is the case's reference fix. ``D`` comes from the first level that
+yields an accepted candidate:
 
 - **L1, patch reversal:** apply the PR's source patch in reverse on ``H``.
-- **L2, code mapping:** for each removed/added group in a hunk, find the added text in the file
-  on ``H`` (exact, then with indentation normalized); if it occurs exactly once, put the removed
-  text back, reindented. File additions or deletions, pure additions or deletions, and
-  import-only groups put the PR outside L2.
+- **L2, code mapping:** for each pair of removed and added blocks in a hunk, find the added block
+  in the file on ``H`` (exactly, then with indentation normalized); if it occurs exactly once, put
+  the removed block back, reindented. File additions or deletions, pure additions or deletions,
+  and import-only changes put the PR outside L2.
 - **L3, agent reconstruction:** a pluggable ``Reconstructor`` edits a copy of ``H``, given all
   earlier feedback (up to four attempts).
 
-The checks each candidate must pass, and where this port differs from the released code, are in
-plan.md Phase 5.
+The checks each candidate must pass, and where this differs from the paper, are in plan.md
+Phase 5.
 """
 
 import ast
 import hashlib
 import json
 import logging
+import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -31,7 +33,6 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
-from glob import escape
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -87,41 +88,26 @@ MAX_LINE_SCALE = 2.50
 MIN_REGRESSION_RATIO = 0.25
 MAX_L3_ATTEMPTS = 4
 LIFECYCLE_REPEATS = 2
-"""Runs per lifecycle state; the released code's default and minimum."""
+"""Runs per lifecycle state. Change2Task repeats the checks to catch unstable outcomes; 2 follows its default."""
 
 PROTECTED_PATTERNS = (".git/**", ".github/**", "**/.DS_Store", "**/__pycache__/**")
-"""The released code's protected paths, without ``paper/``, ``handoff/``, ``benchmark*/`` and
-``evaluation*/``, which are its own repo's layout."""
+"""Repository metadata and build debris, after Change2Task's protected paths (its own repo's layout, such as
+``paper/`` and ``evaluation*/``, is left out)."""
 DEPENDENCY_MANIFESTS = frozenset(
     {"Cargo.toml", "go.mod", "package.json", "pom.xml", "pyproject.toml", "requirements.txt", "setup.cfg", "setup.py"}
 )
 DOC_SUFFIXES = (".md", ".rst", ".adoc")
-"""Docs the released ``case_from_commit`` leaves out of the source change."""
+"""Docs left out of the source change, after Change2Task, which leaves them out of the change to undo."""
 LOCKFILE_NAMES = frozenset(
     {"Cargo.lock", "Pipfile.lock", "package-lock.json", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "yarn.lock"}
 )
 
-SYMBOL_PATTERNS = (
-    re.compile(r"\b(?:async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)"),
-    re.compile(r"\b(?:function|class|interface|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-    re.compile(
-        r"\b(?:public|private|protected|static|final|synchronized|abstract|\s)+"
-        r"[A-Za-z_$][A-Za-z0-9_$<>, ?\[\]]*\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\("
-    ),
-    re.compile(r"\bfunc\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\("),
-    re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
-)
-"""Symbol definitions in changed lines, from the released ``fidelity.py``."""
 
-_CHANGE2TASK_TEST_PATTERNS = (
-    re.compile(r"(?:^|/)(?:tests?|specs?|__tests__)(?:/|_|\.|$)"),
-    re.compile(r"(?:_|\.)(?:test|spec)\.[^/]+$"),
-)
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@[ ]?(.*)")
 _GIT_IDENTITY = ["-c", "user.name=pr-datasets", "-c", "user.email=pr-datasets@localhost", "-c", "commit.gpgsign=false"]
 
 
-# --- Unified diff parsing (the parts of ``unidiff`` the released code uses) ---------------------
+# --- Unified diff parsing ----------------------------------------------------------------------
 
 
 @dataclass
@@ -226,13 +212,26 @@ def parse_patch(text: str) -> list[FilePatch]:
     return files
 
 
+_TEST_DIR = re.compile(r"(?i)^(?:tests?|specs?|testing|__tests__|e2e)$|^tests?_|_tests?$")
+_TEST_NAME = re.compile(
+    r"^(?:test_.+|.+_tests?\.\w+|.+\.(?:test|spec)\.\w+|conftest\.py|[A-Z]\w*Tests?\.(?:java|kt)|Test[A-Z]\w*\.(?:java|kt))$"
+)
+
+
 def is_change2task_test_file(path: str) -> bool:
-    """The released code's test-file rule (``diff_parser.is_test_file``)."""
-    lowered = path.replace("\\", "/").lower()
-    return any(p.search(lowered) for p in _CHANGE2TASK_TEST_PATTERNS)
+    """Whether ``path`` is test code the scope check must protect (the evaluator's tests).
+
+    True under a test directory (``tests/``, ``test/``, ``spec/``, ``__tests__/``, ``e2e/``, ``test_*/``, ``*_test/``)
+    or for a test file name in Python, Go, Rust, TypeScript/JavaScript or Java (``test_*.py``, ``*_test.go``,
+    ``*.test.ts``, ``*.spec.js``, ``FooTest.java``, ``conftest.py``).
+    """
+    parts = PurePosixPath(path).parts
+    if not parts:
+        return False
+    return any(_TEST_DIR.search(part) for part in parts[:-1]) or bool(_TEST_NAME.match(parts[-1]))
 
 
-# --- Fidelity (ported from ``workflow/fidelity.py``) ---------------------------------------------
+# --- Fidelity ---------------------------------------------------------------------------------
 
 
 class ChangeProfile(BaseModel):
@@ -259,66 +258,75 @@ class FidelityReport(BaseModel):
 
 
 def patch_profile(patch: str, target_checks: int = 0, regression_checks: int = 0) -> ChangeProfile:
-    """Count files, hunks, changed lines and symbols, as the released ``profile_patch`` does."""
+    """The paper's source change profile of ``patch``: the files, hunks, changed lines and symbols it touches,
+    plus the given check counts. ``symbol_names`` lists the symbols found.
+
+    A symbol is a name defined on a changed line or named by a hunk header (the enclosing definition git
+    finds), for the definition keywords of Python, TypeScript, Java, Go and Rust.
+    """
     files = parse_patch(patch)
-    symbols: set[str] = set()
+    names: set[str] = set()
     for file in files:
         for hunk in file.hunks:
-            header = hunk.section.strip()
-            if header and (prefix := header.split("(", 1)[0].split()):
-                tail = prefix[-1].strip(":")
-                if re.match(r"^[A-Za-z_$][A-Za-z0-9_.$:-]*$", tail):
-                    symbols.add(tail)
-            for line in hunk.lines:
-                if line.kind in ("+", "-"):
-                    for pattern in SYMBOL_PATTERNS:
-                        symbols.update(pattern.findall(line.value))
+            texts = [hunk.section] + [line.value for line in hunk.lines if line.kind in "+-"]
+            names.update(name for text in texts if (name := _defined_name(text)))
     return ChangeProfile(
-        files=len({f.path for f in files}),
+        files=len(files),
         hunks=sum(len(f.hunks) for f in files),
         changed_lines=sum(f.added + f.removed for f in files),
-        symbols=len(symbols),
+        symbols=len(names),
         target_checks=target_checks,
         regression_checks=regression_checks,
-        symbol_names=sorted(symbols),
+        symbol_names=sorted(names),
     )
 
 
-def _similarity(left: int, right: int) -> float:
-    if left == 0 and right == 0:
-        return 1.0
-    if left == 0 or right == 0:
-        return 0.0
-    return min(left, right) / max(left, right)
+_MODIFIERS = (
+    r"(?:(?:public|private|protected|internal|static|final|abstract|async|export|default|declare|override|"
+    r"sealed|open|inline|unsafe|extern|synchronized|pub(?:\([^)]*\))?)\s+)"
+)
+_KEYWORD_DEFINITION = re.compile(
+    rf"^\s*{_MODIFIERS}*(?:func\s+(?:\([^)]*\)\s*)?|impl\b\s*(?:<[^>]*>)?\s*|function\b\*?\s*|"
+    r"(?:def|class|interface|enum|struct|trait|fn|type|mod)\s+)([A-Za-z_]\w*)"
+)
+_METHOD_DEFINITION = re.compile(rf"^\s*{_MODIFIERS}+(?:[\w<>\[\],.?]+\s+)?([A-Za-z_]\w*)\s*\(")
 
 
-def _directional_ratio(left: int, right: int) -> float | None:
-    if left == 0 and right == 0:
-        return 1.0
-    if left == 0:
-        return None
-    return right / left
+def _defined_name(text: str) -> str | None:
+    """The name ``text`` defines: after a definition keyword, or a method declared with modifiers (Java, TS)."""
+    found = _KEYWORD_DEFINITION.match(text) or _METHOD_DEFINITION.match(text)
+    return found.group(1) if found else None
 
 
 def compare_profiles(source: ChangeProfile, restoration: ChangeProfile) -> FidelityReport:
-    """The published weights and gates, comparing the PR's source patch with the restoration patch."""
-    components = {name: _similarity(getattr(source, name), getattr(restoration, name)) for name in FIDELITY_WEIGHTS}
-    weighted = sum(components[name] * weight for name, weight in FIDELITY_WEIGHTS.items())
-    ratios = {name: _directional_ratio(getattr(source, name), getattr(restoration, name)) for name in FIDELITY_WEIGHTS}
+    """The paper's profile fidelity and gates (Methodology, "Lifecycle and Scope Validation"), comparing the
+    PR's source patch with the restoration patch.
+
+    Each component scores the smaller count over the larger (1 when both are 0), and the weighted sum must be
+    at least ``MIN_FIDELITY``. The restoration must keep ``MIN_SCOPE`` of the source's files, hunks and lines
+    and ``MIN_REGRESSION_RATIO`` of its regression checks, and have at most ``MAX_LINE_SCALE`` times its lines.
+    ``directional_ratios`` is restoration over source (None when the source count is 0, which no gate checks).
+    """
+    components: dict[str, float] = {}
+    ratios: dict[str, float | None] = {}
+    for name in FIDELITY_WEIGHTS:
+        old, new = getattr(source, name), getattr(restoration, name)
+        components[name] = 1.0 if old == new == 0 else min(old, new) / max(old, new)
+        ratios[name] = new / old if old else None
+    score = sum(weight * components[name] for name, weight in FIDELITY_WEIGHTS.items())
     tags = []
-    if weighted < MIN_FIDELITY:
-        tags.append("aggregate_fidelity_below_0.65")
-    for name, tag in (("files", "file"), ("hunks", "hunk"), ("changed_lines", "line")):
+    if round(score, 9) < MIN_FIDELITY:
+        tags.append(f"fidelity_below_{MIN_FIDELITY:.2f}")
+    for name, tag in (("files", "file_scope"), ("hunks", "hunk_scope"), ("changed_lines", "line_scope")):
         ratio = ratios[name]
-        if ratio is None or ratio < MIN_SCOPE:
-            tags.append(f"{tag}_scope_below_0.50")
-    line_scale = ratios["changed_lines"]
-    if line_scale is None or line_scale > MAX_LINE_SCALE:
-        tags.append("line_scale_above_2.50")
-    regression = ratios["regression_checks"]
-    if regression is None or regression < MIN_REGRESSION_RATIO:
-        tags.append("insufficient_regression_surface")
-    return FidelityReport(weighted_score=weighted, components=components, directional_ratios=ratios, failure_tags=tags)
+        if ratio is not None and ratio < MIN_SCOPE:
+            tags.append(f"{tag}_below_{MIN_SCOPE:.2f}")
+    lines, regressions = ratios["changed_lines"], ratios["regression_checks"]
+    if lines is not None and lines > MAX_LINE_SCALE:
+        tags.append(f"line_scale_above_{MAX_LINE_SCALE:.2f}")
+    if regressions is not None and regressions < MIN_REGRESSION_RATIO:
+        tags.append(f"regression_ratio_below_{MIN_REGRESSION_RATIO:.2f}")
+    return FidelityReport(weighted_score=score, components=components, directional_ratios=ratios, failure_tags=tags)
 
 
 def size_problems(source: ChangeProfile, restoration: ChangeProfile) -> list[str]:
@@ -328,195 +336,196 @@ def size_problems(source: ChangeProfile, restoration: ChangeProfile) -> list[str
     return [tag for tag in report.failure_tags if tag.startswith(checks)]
 
 
-# --- Scope (ported from ``workflow/adapters.py``, construction phase) ---------------------------
+# --- Scope ------------------------------------------------------------------------------------
 
 
 def forbidden_paths(changed: list[str], allowed: list[str]) -> list[str]:
-    """Changed paths a task patch may not touch, or that fall outside ``allowed`` globs."""
-    bad = []
-    for path in sorted({str(PurePosixPath(p.replace("\\", "/"))) for p in changed}):
-        relative = PurePosixPath(path)
-        name = relative.name
+    """Changed paths a task patch may not touch, or that fall outside ``allowed`` globs (sorted, normalized).
+
+    Forbidden: empty, absolute or ``..`` paths, anything in ``.git``, ``PROTECTED_PATTERNS``, lock files,
+    dependency manifests and test files.
+    """
+    bad = set()
+    for path in changed:
+        normal = posixpath.normpath(path) if path else ""
+        parts = normal.split("/")
         if (
-            not name
-            or relative.is_absolute()
-            or ".." in relative.parts
-            or ".git" in relative.parts
-            or any(fnmatch(path, p) or relative.match(p) for p in PROTECTED_PATTERNS)
-            or name in LOCKFILE_NAMES
-            or name in DEPENDENCY_MANIFESTS
-            or is_change2task_test_file(path)
-            or is_test_path(path)
-            or not any(path == a or fnmatch(path, a) for a in allowed)
+            normal in ("", ".")
+            or normal.startswith("/")
+            or ".." in parts
+            or ".git" in parts
+            or any(fnmatch(normal, p) or (p.startswith("**/") and fnmatch(normal, p[3:])) for p in PROTECTED_PATTERNS)
+            or parts[-1] in LOCKFILE_NAMES
+            or parts[-1] in DEPENDENCY_MANIFESTS
+            or is_change2task_test_file(normal)
+            or is_test_path(normal)
+            or not any(fnmatch(normal, glob) for glob in allowed)
         ):
-            bad.append(path)
-    return bad
+            bad.add(normal)
+    return sorted(bad)
 
 
-# --- L1 and L2 (ported from ``construction/generation.py``) --------------------------------------
-
-
-@dataclass(frozen=True)
-class EditGroup:
-    path: str
-    before: str
-    """Text the PR added: what to find on the modern base."""
-    after: str
-    """Text the PR removed: what to put back."""
-    section: str
-
-
-def eligible_groups(source_patch: str) -> tuple[list[EditGroup], str]:
-    """L2's edit groups, or an error saying why the patch is outside L2."""
-    groups: list[EditGroup] = []
-    for file in parse_patch(source_patch):
-        if is_change2task_test_file(file.path):
-            continue
-        if file.is_added_file or file.is_removed_file:
-            return [], "pure file additions/deletions are outside Level 2"
-        for hunk in file.hunks:
-            removed: list[str] = []
-            added: list[str] = []
-            for line in hunk.lines:
-                if line.kind == "-":
-                    removed.append(line.value)
-                elif line.kind == "+":
-                    added.append(line.value)
-                elif error := _flush_group(groups, file.path, hunk.section, removed, added):
-                    return [], error
-            if error := _flush_group(groups, file.path, hunk.section, removed, added):
-                return [], error
-    return groups, ""
-
-
-def _flush_group(groups: list[EditGroup], path: str, section: str, removed: list[str], added: list[str]) -> str | None:
-    if not removed and not added:
-        return None
-    if not removed or not added:
-        return "pure additions/deletions are outside Level 2"
-    if _import_only([*removed, *added]):
-        return "import-only edit groups are outside Level 2"
-    groups.append(EditGroup(path=path, before="".join(added), after="".join(removed), section=section))
-    removed.clear()
-    added.clear()
-    return None
-
-
-def _import_only(lines: list[str]) -> bool:
-    meaningful = [line.strip() for line in lines if line.strip()]
-    return bool(meaningful) and all(
-        line.startswith(("import ", "from ", "using ", "#include "))
-        or line in {"(", ")"}
-        or line.endswith((",", "(", ")"))
-        for line in meaningful
-    )
-
-
-def resolve_path(root: Path, source_path: str) -> Path | None:
-    """The file at ``source_path``, or the one file with that name under a same-named parent if it moved."""
-    source = Path(source_path)
-    if source.is_absolute() or ".." in source.parts or not source.name:
-        return None
-    root = root.resolve()
-    exact = root / source
-    if exact.is_file():
-        return exact if exact.resolve() == exact else None
-    parent = source.parent
-    candidates = [
-        c
-        for c in root.rglob(escape(source.name))
-        if c.is_file()
-        and c.resolve() == c
-        and (str(c.relative_to(root).parent).endswith(str(parent)) or c.parent.name == parent.name)
-    ]
-    return candidates[0] if len(candidates) == 1 else None
-
-
-def replace_unique(source: str, before: str, after: str) -> str | None:
-    """Replace the one occurrence of ``before`` (exact, then indentation-normalized) with ``after``."""
-    exact = [m.start() for m in re.finditer(re.escape(before), source)]
-    if len(exact) == 1:
-        return source[: exact[0]] + after + source[exact[0] + len(before) :]
-    normalized = _normalized_occurrences(source, before)
-    if len(normalized) != 1:
-        return None
-    start, end, target_indent, source_indent = normalized[0]
-    replacement = []
-    for line in after.splitlines(keepends=True):
-        if line.strip():
-            body = line[source_indent:] if len(line) >= source_indent else line.lstrip()
-            replacement.append(" " * target_indent + body)
-        else:
-            replacement.append(line)
-    return source[:start] + "".join(replacement) + source[end:]
-
-
-def _normalized_occurrences(source: str, before: str) -> list[tuple[int, int, int, int]]:
-    source_lines = source.splitlines(keepends=True)
-    before_lines = before.splitlines(keepends=True)
-    if not before_lines:
-        return []
-    source_indent = min((len(x) - len(x.lstrip(" ")) for x in before_lines if x.strip()), default=0)
-    needle = [x[source_indent:].rstrip("\r\n") if x.strip() else x.rstrip("\r\n") for x in before_lines]
-    offsets: list[int] = []
-    total = 0
-    for line in source_lines:
-        offsets.append(total)
-        total += len(line)
-    matches = []
-    for index in range(len(source_lines) - len(needle) + 1):
-        window = source_lines[index : index + len(needle)]
-        target_indent = min((len(x) - len(x.lstrip(" ")) for x in window if x.strip()), default=0)
-        normalized = [x[target_indent:].rstrip("\r\n") if x.strip() else x.rstrip("\r\n") for x in window]
-        if normalized == needle:
-            start = offsets[index]
-            end = offsets[index + len(needle)] if index + len(needle) < len(offsets) else total
-            matches.append((start, end, target_indent, source_indent))
-    return matches
+# --- L1 and L2 --------------------------------------------------------------------------------
 
 
 def patch_reversal(repo: Path, source_patch: str) -> str | None:
-    """L1 on the working tree of git repo ``repo``; returns why it failed, or None."""
-    for args in (["--check"], []):
-        done = subprocess.run(
-            ["git", "-C", str(repo), "apply", "--reverse", *args, "-"],
-            input=source_patch,
-            capture_output=True,
-            text=True,
-        )
-        if done.returncode != 0:
-            return done.stderr.strip() or "reverse application failed"
+    """L1 on the working tree of git repo ``repo``; returns why it failed, or None.
+
+    ``git apply`` changes nothing unless every hunk applies, so a failure leaves the tree as it was.
+    """
+    applied = subprocess.run(
+        ["git", "-C", str(repo), "apply", "--reverse", "-"], input=source_patch, capture_output=True, text=True
+    )
+    if applied.returncode:
+        return "the source patch doesn't apply in reverse: " + applied.stderr.strip()[-1000:]
     return None
+
+
+_IMPORT = re.compile(
+    r"^\s*(?:import\b|from\s+\S+\s+import\b|(?:pub\s+)?use\s+[^;]+;\s*$|export\s+(?:\*|\{[^}]*\})\s+from\b|#include\b)"
+)
 
 
 def code_mapping(repo: Path, source_patch: str) -> str | None:
-    """L2 on the working tree of git repo ``repo``; returns why it failed, or None."""
-    groups, error = eligible_groups(source_patch)
-    if error:
-        return error
-    if not groups:
-        return "no eligible paired source edit group"
-    contents: dict[Path, str] = {}
-    for group in groups:
-        resolved = resolve_path(repo, group.path)
-        if resolved is None:
-            return f"modern file unresolved or ambiguous: {group.path}"
-        content = contents.get(resolved)
-        if content is None:
-            content = resolved.read_text(encoding="utf-8", errors="replace")
-        replaced = replace_unique(content, group.before, group.after)
-        if replaced is None:
-            rel = resolved.relative_to(repo.resolve())
-            return f"historical post-change block is missing or ambiguous in {rel} ({group.section})"
-        contents[resolved] = replaced
-    for path, content in contents.items():
-        path.write_text(content, encoding="utf-8")
-        if path.suffix == ".py":
-            try:
-                ast.parse(content, filename=str(path))
-            except SyntaxError as exc:
-                return f"Python reparse failed for {path.name}: {exc}"
+    """L2 on the working tree of git repo ``repo``; returns why it failed, or None.
+
+    Each pair of removed and added blocks in a hunk is mapped once: the added block is looked up in the file
+    on the modern base, exactly and then with indentation normalized, and if it occurs exactly once the removed
+    block takes its place, reindented to match. A PR with a file addition or deletion, a pure addition or
+    deletion, or an import-only change is outside L2. Test files aren't mapped. Nothing is written unless
+    every pair maps.
+    """
+    pairs: dict[str, list[tuple[int, list[str], list[str]]]] = {}
+    for file in parse_patch(source_patch):
+        if is_change2task_test_file(file.path) or is_test_path(file.path):
+            continue
+        if file.is_added_file or file.is_removed_file:
+            return f"file additions or deletions are outside L2 ({file.path})"
+        if not file.hunks:
+            return f"{file.path} has no text hunks to map"
+        for number, hunk in enumerate(file.hunks, 1):
+            for removed, added, import_only in _change_blocks(hunk):
+                if not removed or not added:
+                    return f"pure additions or deletions are outside L2 ({file.path}, hunk {number})"
+                if import_only:
+                    return f"import-only changes are outside L2 ({file.path}, hunk {number})"
+                pairs.setdefault(file.path, []).append((number, removed, added))
+    if not pairs:
+        return "no source change to map"
+    texts: dict[Path, list[str]] = {}
+    for path, edits in pairs.items():
+        target = _resolve(repo, path)
+        if target is None:
+            return f"can't resolve {path} on the modern base"
+        if target not in texts:
+            # Split on "\n" only, as diffs do (``splitlines`` also splits on form feeds and other breaks).
+            texts[target] = re.findall(r"[^\n]*\n|[^\n]+$", target.read_bytes().decode("utf-8", "surrogateescape"))
+        lines = texts[target]
+        for number, removed, added in edits:
+            mapped = _put_back(lines, removed, added)
+            if isinstance(mapped, str):
+                return f"{path}, hunk {number}: {mapped}"
+            lines = mapped
+        texts[target] = lines
+    for target, lines in texts.items():
+        target.write_bytes("".join(lines).encode("utf-8", "surrogateescape"))
     return None
+
+
+def _change_blocks(hunk: Hunk) -> list[tuple[list[str], list[str], bool]]:
+    """Each run of changed lines in ``hunk`` as (removed, added, import-only), lines without their endings.
+
+    A run is import-only when every non-blank line is an import, counting the lines inside a parenthesized
+    import (Python ``from x import (``, Go ``import (``).
+    """
+    blocks = []
+    removed: list[str] = []
+    added: list[str] = []
+    imports, other, in_import = 0, 0, False
+    for line in [*hunk.lines, DiffLine(" ", "")]:
+        if line.kind == "\\":
+            continue
+        text = line.value.rstrip("\r\n")
+        starts_import = bool(_IMPORT.match(text))
+        is_import = in_import or starts_import
+        if starts_import and text.rstrip().endswith("("):
+            in_import = True
+        elif in_import and ")" in text:
+            in_import = False
+        if line.kind == " ":
+            if removed or added:
+                blocks.append((removed, added, imports > 0 and other == 0))
+            removed, added, imports, other = [], [], 0, 0
+            continue
+        (removed if line.kind == "-" else added).append(text)
+        if is_import:
+            imports += 1
+        elif text.strip():
+            other += 1
+    return blocks
+
+
+def _resolve(repo: Path, path: str) -> Path | None:
+    """The regular file inside ``repo`` at ``path``; if there is none, the one tracked file with the same name
+    under a parent directory of the same name (the file moved); None if neither."""
+    pure = PurePosixPath(path)
+    if pure.is_absolute() or ".." in pure.parts:
+        return None
+    root = repo.resolve()
+
+    def regular(candidate: Path) -> bool:
+        return candidate.is_file() and not candidate.is_symlink() and candidate.resolve().is_relative_to(root)
+
+    if regular(repo / pure):
+        return repo / pure
+    if len(pure.parts) < 2:
+        return None
+    tracked = [PurePosixPath(p) for p in _git(repo, "ls-files", "-z").split("\0") if p]
+    found = [repo / p for p in tracked if p.name == pure.name and p.parent.name == pure.parent.name]
+    found = [p for p in found if regular(p)]
+    return found[0] if len(found) == 1 else None
+
+
+def _put_back(lines: list[str], removed: list[str], added: list[str]) -> list[str] | str:
+    """``lines`` with the one occurrence of ``added`` replaced by ``removed``, or why it can't be done."""
+    bare = [line.rstrip("\r\n") for line in lines]
+    size = len(added)
+    starts = range(len(bare) - size + 1)
+    found = [i for i in starts if bare[i : i + size] == added]
+    if not found:
+        wanted = _dedent(added)[1]
+        found = [i for i in starts if _dedent(bare[i : i + size])[1] == wanted]
+    if not found:
+        return "the added lines aren't in the file, even with indentation normalized"
+    if len(found) > 1:
+        return f"the added lines occur {len(found)} times in the file"
+    start = found[0]
+    old_indent, new_indent = _dedent(added)[0], _dedent(bare[start : start + size])[0]
+    ending = "\r\n" if lines[start].endswith("\r\n") else "\n"
+    restored = [_reindent(line, old_indent, new_indent) + ending for line in removed]
+    if not lines[start + size - 1].endswith("\n"):
+        restored[-1] = restored[-1].rstrip("\r\n")
+    return lines[:start] + restored + lines[start + size :]
+
+
+def _dedent(block: list[str]) -> tuple[str, list[str]]:
+    """The common leading whitespace of ``block``'s non-blank lines, and the lines without it (blank ones empty)."""
+    indents = [line[: len(line) - len(line.lstrip())] for line in block if line.strip()]
+    common = os.path.commonprefix(indents) if indents else ""
+    return common, [line[len(common) :] if line.strip() else "" for line in block]
+
+
+def _reindent(line: str, old: str, new: str) -> str:
+    """``line`` moved from indentation ``old`` to ``new``."""
+    if not line.strip() or old == new:
+        return line
+    if line.startswith(old):
+        return new + line[len(old) :]
+    shift = len(new) - len(old)
+    if shift > 0:
+        return new[:shift] + line
+    lead = len(line) - len(line.lstrip())
+    return line[min(lead, -shift) :]
 
 
 # --- L3 hook ----------------------------------------------------------------------------------
@@ -607,7 +616,7 @@ def build_change2task_case(
     if subprocess.run(
         ["git", "-C", str(clone), "merge-base", "--is-ancestor", record.merge_commit_sha, modern]
     ).returncode:
-        # As the released ``case_from_commit``: there is nothing to undo on a base without the PR.
+        # As in Change2Task: there is nothing to undo on a base without the PR.
         return _skip(record, f"the modern base {modern[:12]} doesn't contain the PR's merge commit")
     pre = pr_start_sha(clone, record)
     if pre is None:
@@ -623,7 +632,7 @@ def build_change2task_case(
             record, f"the package moved from {old_dir}/ to {package_dir}/; only a move from the root is mapped"
         )
     source_patch, history_tests, changed_tests = split_diff(clone, pre, record.merge_commit_sha, old_dir)
-    # The released ``case_from_commit`` leaves docs out of the change to undo.
+    # As in Change2Task, docs are left out of the change to undo.
     source_patch = _without_paths(source_patch, lambda path: path.lower().endswith(DOC_SUFFIXES))
     where = "" if old_dir == package_dir else f"{package_dir}/"
     if where:
@@ -651,7 +660,7 @@ def build_change2task_case(
         return _skip(record, "the PR's test change adds or changes no test function")
     allowed = ["**"] if package_dir == "." else [f"{package_dir}/*"]
     if bad := forbidden_paths(patch_paths(source_patch), allowed):  # git reads quoted (non-ASCII) names
-        # As the released code does: a change that touches these can never be undone within scope.
+        # As in Change2Task: a change that touches these can never be undone within scope.
         return _skip(record, f"the PR's source change touches paths a task patch may not change: {bad}")
     test_files = [p for p in changed_tests if is_test_module(p) and (modern_tree / p).is_file()]
     if not test_files:
@@ -744,7 +753,7 @@ def _make_candidate(modern_tree: Path, level: Construction, make: Callable[[Path
 
 
 def _qualification_problems(repo: Path) -> list[str]:
-    """``git diff --check`` and reparsing changed Python, JSON and TOML files (the released qualification gate)."""
+    """``git diff --check`` and reparsing changed Python, JSON and TOML files (Change2Task's parse check)."""
     problems = []
     check = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--check"], capture_output=True, text=True)
     if check.returncode != 0:
@@ -847,7 +856,8 @@ def lifecycle_checks(challenge: list[dict[str, str]], healthy: list[dict[str, st
     """(target checks, regression checks) from per-test outcomes in every run of each state.
 
     Targets pass in every healthy/restored run and fail in every task-state run with an assertion
-    failure; ``error`` (including import failures) doesn't count, as in the released lifecycle.
+    failure; ``error`` (including import failures) doesn't count, since the paper treats a run that
+    can't start as inconclusive.
     """
     passing = set.intersection(*(set(t for t, o in run.items() if o == "passed") for run in healthy))
     targets = sorted(t for t in passing if all(run.get(t) == "failed" for run in challenge))
@@ -932,7 +942,7 @@ def _defined_at(clone: Path, sha: str, name: str) -> bool:
 
 def _tests_touched(clone: Path, pre: str, merge: str, paths: list[str]) -> int:
     """Test functions the PR adds or changes in ``paths``: new at ``merge``, or with a different body than at
-    ``pre`` (compared with ``ast``, as the released ``history._discover`` does)."""
+    ``pre`` (compared with ``ast``)."""
     count = 0
     for path in paths:
         before, after = _tests_in(_show(clone, pre, path)), _tests_in(_show(clone, merge, path))
