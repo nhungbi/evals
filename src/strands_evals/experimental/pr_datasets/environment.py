@@ -300,10 +300,15 @@ RUN cd {REPO_DIR} && {remove}rm -rf .git && {_fresh_commit()} && chown -R {RUNNE
 
 
 def _fresh_commit() -> str:
-    """One commit holding every file, hooks off; ``--force`` keeps tracked files that match .gitignore."""
+    """One commit holding every file, hooks off; ``--force`` keeps tracked files that match .gitignore.
+
+    ``safe.directory``: in the agent image root makes this commit in a tree the base image gave the runner,
+    which git otherwise refuses (exit 128, "dubious ownership").
+    """
+    git = f"git -C {REPO_DIR} -c safe.directory={REPO_DIR}"
     return (
-        f"git -C {REPO_DIR} init -q && git -C {REPO_DIR} config core.hooksPath /dev/null"
-        f" && git -C {REPO_DIR} add -A --force && git -C {REPO_DIR} {_GIT_IDENTITY} commit -q -m 'start state'"
+        f"{git} init -q && {git} config core.hooksPath /dev/null"
+        f" && {git} add -A --force && {git} {_GIT_IDENTITY} commit -q -m 'start state'"
     )
 
 

@@ -110,6 +110,13 @@ def test_agent_dockerfile_removes_hidden_paths_and_history():
     assert "rm -rf --" not in env.agent_dockerfile(_spec())
 
 
+def test_root_may_commit_in_the_tree_the_base_image_gave_the_runner():
+    """Without safe.directory git refuses with exit 128 ("dubious ownership"), as both images did on Docker."""
+    assert "chown -R runner /app" in env.base_dockerfile(_spec())
+    git_steps = env.agent_dockerfile(_spec()).count("git -C /app")
+    assert git_steps == 4 and env.agent_dockerfile(_spec()).count("git -C /app -c safe.directory=/app") == git_steps
+
+
 def test_run_blocks_denied_hosts_and_mounts_read_only(monkeypatch):
     calls = []
     monkeypatch.setattr(env.subprocess, "run", lambda args, **kwargs: calls.append(args))
