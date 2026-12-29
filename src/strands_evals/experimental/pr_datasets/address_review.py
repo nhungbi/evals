@@ -44,7 +44,7 @@ from .review_cases import (
     swap_symbol,
     untrusted,
 )
-from .review_comments import LabeledComment, ReviewLabels, ReviewRound, rebased_base
+from .review_comments import LabeledComment, ReviewLabels, ReviewRound, fix_files, rebased_base
 
 logger = logging.getLogger(__name__)
 
@@ -291,17 +291,11 @@ def _to_address(c: LabeledComment) -> CommentToAddress:
 
 
 def _linked_files(clone: Path, round_: ReviewRound, kept: Sequence[LabeledComment]) -> list[str]:
-    """Files the linked commits changed for these comments: the commented file (even one the merged PR no
-    longer changes) and tests for inline comments, the PR's files for general ones."""
+    """Files the linked commits changed for these comments: their ``fix_files``, the files the linker was shown."""
     files: set[str] = set()
     for c in kept:
-        paths = sorted({*round_.pr_files, *([c.feedback.path] if c.feedback.path else [])})
         for sha in c.link.commits:  # type: ignore[union-attr]
-            diff = _git(clone, "diff", "--name-only", "-z", round_.step_base(sha), sha, "--", *paths)
-            changed = set(diff.split("\0")) - {""}
-            if c.feedback.kind == "inline" and c.feedback.path:
-                changed &= {c.feedback.path} | {p for p in changed if is_test_path(p)}
-            files |= changed
+            files |= fix_files(clone, round_, c.feedback, sha)
     return sorted(files)
 
 

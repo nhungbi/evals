@@ -14,10 +14,12 @@ Follows FineCR (arXiv 2612.01019), which publishes its method and criteria but n
   implies a change. An ``Uncertain`` answer counts as not actionable, as in FineCR.
 - **Criterion labeler (FineCR 3.4, Table 2):** one of the 14 criteria, or none (dropped), plus a
   defect flag for the defects-only score (LangChain's subset, plan row 13).
-- **Linker (FineCR 3.5):** candidates are the PR's later commits; for an inline comment only
-  those touching its file, with only that file's diff; for a general comment each file's diff is
-  cut to 150 lines. The LLM answers resolved, partially resolved or not resolved, and which
-  candidates did it, from evidence in the diff rather than topic overlap.
+- **Linker (FineCR 3.5):** candidates are the PR's later commits that change a file the comment
+  can be resolved in: for an inline comment its file or a test file, with its file's diff whole
+  (FineCR shows only that one, which can't show a test the reviewer asked for); for a general
+  comment the PR's files. Other files' diffs are cut to 150 lines. The LLM answers resolved,
+  partially resolved or not resolved, and which candidates did it, from evidence in the diff
+  rather than topic overlap.
 - **Compliance check (plan, Martian's planned checks; Kiro's measures):** for acted-on Strandly
   comments, the lines the fix changed, the share of the fix's added lines still there at the
   merge and on today's main (a low share hints at a revert), and acted-on rates by Strandly's
@@ -42,6 +44,7 @@ from strands.decisions import DecisionModel, Question, Uncertain
 
 from ..._async import run_async
 from .environment import commit_date, ensure_clone, ensure_commit, pre_merge_sha
+from .fix_cases import is_test_path
 from .records import Author, AuthorType, PullRequestRecord
 
 logger = logging.getLogger(__name__)
@@ -611,8 +614,8 @@ def comment_state(record: PullRequestRecord, round_: ReviewRound, comment: Feedb
 def link_candidates(
     comment: Feedback, round_: ReviewRound, clone: Path, committed: dict[str, datetime] | None = None
 ) -> tuple[list[str], bool]:
-    """Later states that could resolve ``comment``: made after it (FineCR 3.5), and changing its file (inline)
-    or any of the PR's files (general), whether or not the merged PR still changes that file.
+    """Later states that could resolve ``comment``: made after it (FineCR 3.5) and changing one of its
+    ``fix_files``.
 
     ``committed`` gives PR commits' times; a force-pushed head gets its git commit time. Steps that change
     nothing relevant are left out before the ``MAX_CANDIDATES`` cut, so they can't push real fixes out.
@@ -622,16 +625,27 @@ def link_candidates(
     def made_after(sha: str) -> bool:
         return (times[sha] if sha in times else commit_date(clone, sha)) > comment.created_at
 
-    later = [sha for sha in round_.later_commits if made_after(sha)]
-    paths = [comment.path] if comment.kind == "inline" and comment.path else round_.pr_files
-    later = [sha for sha in later if _step_files(clone, round_, sha, paths)]
+    later = [sha for sha in round_.later_commits if made_after(sha) and fix_files(clone, round_, comment, sha)]
     return later[:MAX_CANDIDATES], len(later) > MAX_CANDIDATES
+
+
+def fix_files(clone: Path, round_: ReviewRound, comment: Feedback, sha: str) -> set[str]:
+    """Files step ``sha`` changed that can resolve ``comment``: an inline comment's own file (even one the merged
+    PR no longer changes) and the PR's test files, since a requested test lands in one; the PR's files for a
+    general comment."""
+    if comment.kind == "inline" and comment.path:
+        changed = _step_files(clone, round_, sha, sorted({*round_.pr_files, comment.path}))
+        return {p for p in changed if p == comment.path or is_test_path(p)}
+    return _step_files(clone, round_, sha, round_.pr_files)
 
 
 def link_state(
     record: PullRequestRecord, round_: ReviewRound, comment: LabeledComment, candidates: list[str], clone: Path
 ) -> str:
-    """FineCR's linker input: the PR, the comment with its file, line and criterion, and each candidate's diff."""
+    """FineCR's linker input: the PR, the comment with its file, line and criterion, and each candidate's diff.
+
+    An inline comment gets its file's diff whole and the test files' diffs cut like a general comment's.
+    """
     feedback = comment.feedback
     by_sha = {c.sha: c for c in record.commits}
     blocks = []
@@ -647,6 +661,8 @@ def link_state(
         base = round_.step_base(sha)
         if feedback.kind == "inline" and feedback.path:
             diff = _git(clone, "diff", base, sha, "--", feedback.path)
+            if tests := sorted(fix_files(clone, round_, feedback, sha) - {feedback.path}):
+                diff += _cut_file_diffs(_git(clone, "diff", base, sha, "--", *tests), MAX_GENERAL_FILE_DIFF_LINES)
         else:
             diff = _cut_file_diffs(_git(clone, "diff", base, sha, "--", *round_.pr_files), MAX_GENERAL_FILE_DIFF_LINES)
         blocks.append(f"<candidate>\n{header}\n<diff>\n{diff}\n</diff>\n</candidate>")
@@ -694,19 +710,20 @@ def _clip(text: str, limit: int) -> str:
 def compliance(
     comment: LabeledComment, round_: ReviewRound, clone: Path, merge_sha: str, modern_sha: str | None
 ) -> Compliance | None:
-    """Fix size and how much of the fix survives, for an acted-on comment."""
+    """Fix size and how much of the fix survives, for an acted-on comment, over the linked commits' ``fix_files``."""
     if comment.link is None or not comment.link.acted_on:
         return None
-    own = comment.feedback.path
-    paths = [own] if comment.feedback.kind == "inline" and own else round_.pr_files
     fix_lines, added = 0, defaultdict(list)
     for sha in comment.link.commits:
         base = round_.step_base(sha)
-        for line in _git(clone, "diff", "--numstat", base, sha, "--", *paths).splitlines():
+        files = sorted(fix_files(clone, round_, comment.feedback, sha))
+        if not files:  # an empty pathspec would diff every file
+            continue
+        for line in _git(clone, "diff", "--numstat", base, sha, "--", *files).splitlines():
             a, r, _ = line.split("\t", 2)
             if a != "-":
                 fix_lines += int(a) + int(r)
-        for path in sorted(_step_files(clone, round_, sha, paths)):  # one file at a time: no header parsing
+        for path in files:  # one file at a time: no header parsing
             for line in _git(clone, "diff", base, sha, "--", path).splitlines():
                 if line.startswith("+") and not line.startswith("+++") and len(line[1:].strip()) >= KEPT_LINE_MIN_CHARS:
                     added[path].append(line[1:].strip())

@@ -469,6 +469,52 @@ def test_general_comment_candidates_skip_steps_that_change_no_pr_file(tmp_path):
     assert candidates == [fix], "a step with no change to a PR file doesn't use up a candidate slot"
 
 
+def _test_only_fix(tmp_path):
+    """c1 adds a.py; later, ``other`` changes only notes.py and ``fix`` adds tests/test_a.py."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / "a.py").write_text("def parse(x):\n    return x\n")
+    (repo / "notes.py").write_text("n = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "c1")
+    c1 = _git(repo, "rev-parse", "HEAD")
+    (repo / "notes.py").write_text("n = 2\n")
+    _git(repo, "commit", "-q", "-am", "other")
+    other = _git(repo, "rev-parse", "HEAD")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_a.py").write_text("def test_parse_none():\n    assert parse(None) is None\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "fix")
+    fix = _git(repo, "rev-parse", "HEAD")
+    files = ["a.py", "notes.py", "tests/test_a.py"]
+    round_ = rc.ReviewRound(index=0, head_sha=c1, commits=[c1], later_commits=[other, fix], pr_files=files)
+    ask = rc.Feedback(
+        id="i", kind="inline", author=STRANDLY, body="Add a test", created_at=_at(5), anchor_sha=c1, path="a.py"
+    )
+    return repo, round_, {c1: _at(0), other: _at(10), fix: _at(20)}, fix, ask
+
+
+def test_an_inline_comment_can_be_resolved_in_a_test_file(tmp_path):
+    """A requested test lands in a test file, not the commented one (harness-sdk #7206's comment on _mime.py)."""
+    repo, round_, times, fix, ask = _test_only_fix(tmp_path)
+
+    candidates, _ = rc.link_candidates(ask, round_, repo, times)
+    state = rc.link_state(_record([_commit(round_.head_sha, 0)]), round_, rc.LabeledComment(feedback=ask), [fix], repo)
+
+    assert candidates == [fix], "a step that changes only another source file isn't a candidate"
+    assert "test_parse_none" in state and "notes.py" not in state
+
+
+def test_compliance_counts_a_test_only_fix_of_an_inline_comment(tmp_path):
+    repo, round_, _, fix, ask = _test_only_fix(tmp_path)
+    comment = rc.LabeledComment(feedback=ask, link=rc.Link(status="resolved", commits=[fix], candidates=[fix]))
+
+    result = rc.compliance(comment, round_, repo, fix, None)
+
+    assert result is not None and (result.fix_lines, result.kept_at_merge) == (2, 1.0)
+
+
 def test_a_force_pushed_head_committed_before_the_comment_is_not_a_candidate(tmp_path, monkeypatch):
     round_ = rc.ReviewRound(index=0, head_sha="h", commits=["h"], later_commits=["old", "new"], pr_files=["a.py"])
     pushed = {"old": _at(10), "new": _at(30)}
