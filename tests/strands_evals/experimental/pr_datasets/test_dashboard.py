@@ -85,6 +85,8 @@ def test_dashboard_shows_each_step_and_escapes_pr_text(tmp_path):
     bar = page[page.index('<header class="bar">') : page.index('<span class="name">')]
     assert '<div class="brand"' in bar and "<svg" in bar, "the UI's wordmark, not the plain-text fallback"
     assert 'class="theme-toggle"' in page
+    assert set(_data(page)["tag_meanings"]) == {"B2", "B2-private", "B3", "port", "leftover-hint"}
+    assert 'id="tag-legend"' in page, "every quality tag on a row is explained"
     rows = {r["number"]: r for r in _data(page)["rows"]}
     steps = {s["name"]: s for s in rows[1]["steps"]}
     assert steps["Fix inputs"]["status"] == "done"
@@ -97,7 +99,7 @@ def test_dashboard_shows_each_step_and_escapes_pr_text(tmp_path):
     assert rows[1]["rounds"][0]["comments"][0]["trail"][-1]["needs"] == "review-labels --model"
     second = {s["name"]: s for s in rows[2]["steps"]}
     assert second["Fix inputs"]["status"] == "skipped" and second["Review rounds"]["status"] == "skipped"
-    assert second["Split"]["summary"] == "train: written by Strandly"
+    assert (second["Split"]["status"], second["Split"]["summary"]) == ("train", "train: written by Strandly")
     models = _data(page)["step_models"]
     assert set(models) <= set(steps), "model badges only name real steps"
     assert [m["kind"] for m in models["Review rounds"]] == ["DecisionModel"]
@@ -179,7 +181,7 @@ def test_dashboard_reads_case_directories_and_screened_rounds(tmp_path):
     assert first["quality judges"] == ["judge: issue clarity 0, test scope 0"]
     assert first["fail-to-pass"] == ["1 test", "t::f"] and first["held-out test set"] == "eligible"
     second = rows[2]["Fix case"]
-    assert (second["status"], second["summary"]) == ("partial", "training only")
+    assert (second["status"], second["summary"]) == ("train", "training only"), "a training case isn't unfinished"
     fields = {f["label"]: f["value"] for f in second["fields"]}
     assert fields["start"] == "patch-reversal at ssssssssssss · Change2Task fidelity 0.9"
     assert fields["leftover hints"] == ["README.md:3 parse"] and fields["held-out test set"] == "a leftover hint"

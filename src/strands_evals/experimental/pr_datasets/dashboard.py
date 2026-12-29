@@ -20,7 +20,7 @@ from typing import Any
 
 from .address_review import AddressCase
 from .fix_cases import FixCase, FixInputs, is_test_path, problem_statement
-from .quality import tag_case
+from .quality import B2, B2_PRIVATE, B3, LEFTOVER_HINT, PORT, tag_case
 from .records import PullRequestRecord
 from .review_cases import ReviewCase
 from .review_comments import LabeledComment, ReviewLabels
@@ -54,6 +54,15 @@ STEP_MODELS: dict[str, list[dict[str, Any]]] = {
     ],
 }
 """What runs each step: every classification is a ``DecisionModel``; an Agent writes text or reads the repo."""
+
+TAG_MEANINGS: dict[str, str] = {
+    B2: "a test calls a name the PR adds or changes that the statement never mentions; given as an interface hint",
+    B2_PRIVATE: "like B2, but the name is private, so the test checks an implementation detail: training only",
+    B3: "the statement links to something the agent can't open (a URL, a code-host link, another issue)",
+    PORT: "a [PORT] issue: the other SDK's change is the answer: training only",
+    LEFTOVER_HINT: "a Change2Task task state still mentions what was undone: training only",
+}
+"""The quality tags (``quality.py``, after SWE-rebench V2's B1-B3); B1 needs agent runs and isn't set yet."""
 
 
 def build_dashboard(
@@ -135,11 +144,13 @@ def dashboard_data(
             "address_cases": address_cases is not None,
         },
         "step_models": STEP_MODELS,
+        "tag_meanings": TAG_MEANINGS,
         "rows": rows,
     }
 
 
-# --- Steps: {name, lane, status: done|partial|skipped|not-run, summary, fields} -------------------
+# --- Steps: {name, lane, status: done|train|partial|skipped|not-run, summary, fields} ---------------
+# "train" is a good outcome that goes to training, not the held-out test set; "partial" is unfinished work.
 # A field is one thing the step extracts or labels: its value, or (value None) what the step needs to run.
 
 
@@ -243,7 +254,7 @@ def _fix_case(case: FixCase | None, inputs: FixInputs | None, given: bool) -> di
             fields.append(_field("leftover hints", [f"{h.path}:{h.line} {h.term}" for h in case.leftover_hints]))
         if case.test_set_eligible:
             return _step("Fix case", "fix", "done", "test-set eligible", fields)
-        return _step("Fix case", "fix", "partial", "training only", fields)
+        return _step("Fix case", "fix", "train", "training only", fields)
     later = [
         _field("fail-to-pass and pass-to-pass tests", needs="Docker or Finch (fix-cases)"),
         _field("quality judges", needs="fix-cases --judge-model"),
@@ -379,7 +390,7 @@ def _split(decision: Any, cutoff: datetime | None) -> dict[str, Any]:
     if len(decision.group) > 1:
         fields.append(_field("kept with related PRs", ", ".join(f"#{n}" for n in decision.group)))
     if decision.split == "train":
-        return _step("Split", "pr", "partial", f"train: {decision.reason}", fields)
+        return _step("Split", "pr", "train", f"train: {decision.reason}", fields)
     needs = "the model under test and a judge model; until it runs, the PR's cases stay in training"
     fields.append(_field("memorization check", needs=needs))
     return _step("Split", "pr", "done", f"test side: {decision.reason}", fields)
@@ -539,7 +550,8 @@ td .path { font-weight: 400; }
 .tag.DecisionModel { color: var(--data); background: color-mix(in srgb, var(--data) 10%, var(--card)); }
 .tag.Agent { color: var(--evals); background: color-mix(in srgb, var(--evals) 10%, var(--card)); }
 .tag.container { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, var(--card)); }
-.done { color: var(--good); } .partial { color: var(--warn); } .skipped { color: var(--bad); }
+.done { color: var(--good); } .train { color: var(--data); } .partial { color: var(--warn); }
+.skipped { color: var(--bad); }
 .not-run { color: var(--ink3); }
 .dots { display: flex; gap: 5px; padding-top: 4px; }
 .dots i, .legend i { width: 10px; height: 10px; border-radius: 50%; background: currentColor; display: inline-block; }
@@ -587,6 +599,7 @@ __THEME__
       <span><span class="tag Agent">Agent</span> writes text or uses repo tools</span>
       <span><span class="tag container">container</span> needs Docker or Finch</span>
     </div>
+    <div class="legend" id="tag-legend"></div>
     <div class="ctl" style="margin-top:24px">
       <input class="find" type="search" id="f-q" placeholder="Search title, number, tag" aria-label="Search">
       <select class="find" id="f-repo" aria-label="Repository"></select>
@@ -595,7 +608,8 @@ __THEME__
       <select class="find" id="f-step" aria-label="Step"></select>
       <span class="grow"></span>
       <span class="legend" style="margin:0">
-        <span class="done"><i></i>done</span><span class="partial"><i></i>partial</span>
+        <span class="done"><i></i>done</span><span class="train"><i></i>training</span>
+        <span class="partial"><i></i>partial</span>
         <span class="skipped"><i></i>stopped</span><span><i class="not-run"></i>not run</span>
       </span>
       <span class="path" id="count"></span>
@@ -613,7 +627,8 @@ __THEME__
 const DATA = JSON.parse(document.getElementById("data").textContent);
 const rows = DATA.rows;
 const stepNames = rows.length ? rows[0].steps.map(s => s.name) : [];
-const STATUS = {"done": "done", "partial": "partial", "skipped": "stopped", "not-run": "not run"};
+const STATUS = {"done": "done", "train": "training", "partial": "partial", "skipped": "stopped", "not-run": "not run"};
+const BY_LABEL = Object.fromEntries(Object.entries(STATUS).map(([status, label]) => [label, status]));
 const el = (tag, attrs = {}, ...kids) => {
   const n = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -633,6 +648,13 @@ function kinds(name) {
   return box;
 }
 
+const tagLegend = document.getElementById("tag-legend");
+for (const [name, meaning] of Object.entries(DATA.tag_meanings)) {
+  tagLegend.append(el("span", {}, tag(name, "warn"), document.createTextNode(" " + meaning)));
+}
+const noB1 = "B1 (a correct fix fails unrelated tests) needs agent runs and isn't set yet";
+tagLegend.append(el("span", {class: "path", text: noB1}));
+
 document.getElementById("meta").textContent =
   `${rows.length} PRs · generated ${DATA.generated}` +
   (DATA.cutoff ? ` · split cutoff ${DATA.cutoff.slice(0, 10)}` : "") +
@@ -645,7 +667,7 @@ function funnel() {
     const statuses = rows.map(r => r.steps[i].status);
     // Training (partial) passes the other steps; the Split box counts the held-out test side only.
     const split = name === "Split";
-    const passed = statuses.filter(s => s === "done" || (s === "partial" && !split)).length;
+    const passed = statuses.filter(s => s === "done" || ((s === "train" || s === "partial") && !split)).length;
     const notRun = statuses.every(s => s === "not-run");
     const bar = el("div", {class: "passbar"}); const fill = el("span");
     fill.style.width = notRun ? "0" : (100 * passed / Math.max(rows.length, 1)) + "%";
@@ -667,7 +689,8 @@ function options(id, label, values) {
 options("f-repo", "All repos", [...new Set(rows.map(r => r.repo))]);
 options("f-author", "All authors", [...new Set(rows.map(r => r.author_type))]);
 options("f-split", "Any split", ["test", "train"]);
-options("f-step", "Any step", stepNames.flatMap(n => [n + ": done", n + ": partial", n + ": stopped"]));
+const SHOWN = ["done", "training", "partial", "stopped"];
+options("f-step", "Any step", stepNames.flatMap(n => SHOWN.map(s => n + ": " + s)));
 document.getElementById("f-q").addEventListener("input", render);
 
 function matches(r) {
@@ -678,7 +701,7 @@ function matches(r) {
   if (v("f-step")) {
     const [name, want] = v("f-step").split(": ");
     const step = r.steps.find(s => s.name === name);
-    if (!step || step.status !== (want === "stopped" ? "skipped" : want)) return false;
+    if (!step || step.status !== BY_LABEL[want]) return false;
   }
   const q = v("f-q").trim().toLowerCase();
   if (q && !(`#${r.number} ${r.title} ${r.tags.join(" ")} ${r.author}`.toLowerCase().includes(q))) return false;
@@ -755,7 +778,11 @@ function render() {
     const chips = tags.firstChild;
     chips.append(tag(r.author_type));
     if (r.split) chips.append(tag(r.split, r.split === "test" ? "ok" : ""));
-    for (const t of r.tags) chips.append(tag(t, "warn"));
+    for (const t of r.tags) {
+      const chip = tag(t, "warn");
+      if (DATA.tag_meanings[t]) chip.title = DATA.tag_meanings[t];
+      chips.append(chip);
+    }
     if (r.related.length) chips.append(tag(`related ×${r.related.length}`));
     const caret = el("span", {class: "caret"});
     const link = r.url.startsWith("https://github.com/")
