@@ -272,7 +272,8 @@ def test_test_set_eligibility():
     assert _case(judge_verdicts=flagged, tags=["underspecified"]).test_set_eligible, "a flag is a tag, not a drop"
     assert _case(judge_verdicts=ok, tags=["B2", "B2-private"]).test_set_eligible
     assert not _case(judge_verdicts=ok, statement_source="generated").test_set_eligible
-    assert not _case(judge_verdicts=ok, tags=["port"]).test_set_eligible
+    port = _case(judge_verdicts=ok, tags=["port"])
+    assert port.test_set_eligible and port.task == "port" and _case().task == "fix", "a port is its own task type"
     assert not _case(judge_verdicts=ok, pr_author_type=AuthorType.STRANDLY).test_set_eligible
     assert not _case(judge_verdicts=ok, tags=["leftover-hint"]).test_set_eligible
     assert _case(judge_verdicts=ok, tags=["B2", "B3"]).test_set_eligible

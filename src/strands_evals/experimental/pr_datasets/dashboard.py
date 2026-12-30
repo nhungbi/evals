@@ -62,7 +62,7 @@ TAG_MEANINGS: dict[str, str] = {
     B2: "a test calls a name the PR adds or changes that the statement never mentions; given as an interface hint",
     B2_PRIVATE: "like B2, but the name is private, so the test checks an implementation detail: reported apart",
     B3: "the statement links to something the agent can't open (a URL, a code-host link, another issue)",
-    PORT: "a [PORT] issue: the other SDK's change is the answer: training only",
+    PORT: "a [PORT] issue: the other SDK's change is in the checkout, so it's a port task, scored apart from fixes",
     LEFTOVER_HINT: "a Change2Task task state still mentions what was undone: training only",
     UNDERSPECIFIED: "a judge rated the statement too vague to know what a correct fix must do, or couldn't decide:"
     " reported apart",
@@ -261,11 +261,12 @@ def _fix_case(case: FixCase | None, inputs: FixInputs | None, given: bool) -> di
         ]
         if case.leftover_hints:
             fields.append(_field("leftover hints", [f"{h.path}:{h.line} {h.term}" for h in case.leftover_hints]))
+        kind = " (a port task)" if case.task == "port" else ""
         if case.test_set_eligible:
             flaws = [tag for tag in case.tags if tag in FLAW_TAGS]
-            summary = "test-set eligible" + (f", reported apart: {', '.join(flaws)}" if flaws else "")
+            summary = "test-set eligible" + kind + (f", reported apart: {', '.join(flaws)}" if flaws else "")
             return _step("Fix case", "fix", "done", summary, fields)
-        return _step("Fix case", "fix", "train", "training only", fields)
+        return _step("Fix case", "fix", "train", "training only" + kind, fields)
     later = [
         _field("fail-to-pass and pass-to-pass tests", needs="Docker or Finch (fix-cases)"),
         _field("quality judges", needs="fix-cases --judge-model"),
@@ -410,7 +411,7 @@ def _tasks(fix: FixCase | None, reviews: list[ReviewCase], addresses: list[Addre
             _block("reference fix (source patch)", fix.source_patch),
             _block("hidden tests (test patch)", fix.test_patch),
         ]
-        tasks.append(_task(f"Fix case {fix.case_id}", agent, grader))
+        tasks.append(_task(f"{fix.task.capitalize()} case {fix.case_id}", agent, grader))
     for review in sorted(reviews, key=lambda c: c.round_index):
         view = review.agent_view()
         agent = [

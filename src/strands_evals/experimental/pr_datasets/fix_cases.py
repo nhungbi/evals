@@ -151,11 +151,15 @@ class FixCase(BaseModel):
         return interface_hint(self.hinted_interfaces)
 
     @property
-    def test_set_eligible(self) -> bool:
-        """Held-out test set: an issue statement, every judge answered, not a port, no leftover hints,
-        not by Strandly. A ``FLAW_TAGS`` tag doesn't keep a case out; reports show it apart.
+    def task(self) -> Literal["fix", "port"]:
+        """A ``port`` case is its own task type: the issue asks to port another SDK's change, which the agent's
+        checkout of the whole repo already holds, so reports score ports apart from fixes."""
+        return "port" if PORT in self.tags else "fix"
 
-        Leaving out ``port`` cases is Kiro's rule: their statement links to the other SDK's change.
+    @property
+    def test_set_eligible(self) -> bool:
+        """Held-out test set: an issue statement, every judge answered, no leftover hints, not by Strandly.
+        A ``FLAW_TAGS`` tag doesn't keep a case out, and neither does being a port; reports show both apart.
         """
         return not self.test_set_blockers
 
@@ -166,7 +170,6 @@ class FixCase(BaseModel):
             "generated statement": self.statement_source != "issue",
             "not judged": not self.judge_verdicts,
             "a judge call failed": any(v.failed for v in self.judge_verdicts),
-            "a port": PORT in self.tags,
             "a leftover hint": LEFTOVER_HINT in self.tags,
             "written by Strandly": self.pr_author_type == AuthorType.STRANDLY,
         }

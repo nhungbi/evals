@@ -1,7 +1,7 @@
 """Reports per the plan's component 21, each split into the held-out test set and training.
 
 - **Fix:** pass rate (all tests pass) and mean partial-credit score, overall and for clean cases (no
-  ``FLAW_TAGS`` tag), by tag, PR author type and how the start state was built.
+  ``FLAW_TAGS`` tag), by tag, PR author type and how the start state was built; port cases on their own.
 - **Review:** CorrectRate, recall, strict and judge-checked precision, for all kept comments and for
   defects only, and by criterion (FineCR's metrics, macro over cases).
 - **Address review:** solved rate, CorrectRate and mean RSR, by criterion; push-back cases on their own.
@@ -32,10 +32,12 @@ class Rate(BaseModel):
 
 
 class FixReport(BaseModel):
-    """``clean`` leaves out cases with a ``FLAW_TAGS`` tag, which ``overall`` counts."""
+    """Every rate but ``ports`` covers fix cases only, since a port is its own task type (``FixCase.task``).
+    ``clean`` leaves out cases with a ``FLAW_TAGS`` tag, which ``overall`` counts."""
 
     overall: Rate
     clean: Rate
+    ports: Rate
     by_tag: dict[str, Rate] = Field(default_factory=dict)
     by_author: dict[str, Rate] = Field(default_factory=dict)
     by_construction: dict[str, Rate] = Field(default_factory=dict)
@@ -43,7 +45,8 @@ class FixReport(BaseModel):
 
 def fix_report(cases: Sequence[FixCase], grades: Mapping[str, FixGrade]) -> FixReport:
     """Over the cases that have a grade; a case with several tags counts under each."""
-    graded = [(c, grades[c.case_id]) for c in cases if c.case_id in grades]
+    graded = [(c, grades[c.case_id]) for c in cases if c.case_id in grades and c.task == "fix"]
+    ports = [(c, grades[c.case_id]) for c in cases if c.case_id in grades and c.task == "port"]
 
     def rate(items: Sequence[tuple[FixCase, FixGrade]]) -> Rate:
         n = len(items)
@@ -60,6 +63,7 @@ def fix_report(cases: Sequence[FixCase], grades: Mapping[str, FixGrade]) -> FixR
     return FixReport(
         overall=rate(graded),
         clean=rate([item for item in graded if not FLAW_TAGS.intersection(item[0].tags)]),
+        ports=rate(ports),
         by_tag={k: rate(v) for k, v in sorted(by_tag.items())},
         by_author={k: rate(v) for k, v in _group(graded, lambda i: author_label(i[0].pr_author_type)).items()},
         by_construction={k: rate(v) for k, v in _group(graded, lambda i: i[0].construction).items()},

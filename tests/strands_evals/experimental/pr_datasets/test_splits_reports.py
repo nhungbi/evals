@@ -138,14 +138,16 @@ def _fix(case_id, tags=(), author=AuthorType.HUMAN, construction="pre-merge"):
 def test_fix_report_by_tag_author_and_construction():
     cases = [
         _fix("a", ["B3"]),
-        _fix("b", ["B3", "port"], construction="code-mapping"),
+        _fix("b", ["B3"], construction="code-mapping"),
         _fix("c", author=None),
         _fix("d"),
+        _fix("e", ["port"]),
     ]
     grades = {
         "a": FixGrade(passed=True, score=1.0, fail_to_pass_passed=1, pass_to_pass_passed=1),
         "b": FixGrade(passed=False, score=0.5, fail_to_pass_passed=1, pass_to_pass_passed=0),
         "c": FixGrade(passed=False, score=0.0, fail_to_pass_passed=0, pass_to_pass_passed=0),
+        "e": FixGrade(passed=True, score=1.0, fail_to_pass_passed=1, pass_to_pass_passed=1),
     }
 
     report = reports.fix_report(cases, grades)
@@ -153,6 +155,7 @@ def test_fix_report_by_tag_author_and_construction():
     assert (report.overall.cases, report.overall.passed, report.overall.mean_score) == (3, pytest.approx(1 / 3), 0.5)
     assert report.by_tag["B3"].passed == 0.5 and report.by_tag["untagged"].cases == 1
     assert set(report.by_author) == {"human", "untagged"} and report.by_construction["code-mapping"].cases == 1
+    assert (report.ports.cases, report.ports.passed) == (1, 1.0) and "port" not in report.by_tag, "its own task type"
 
 
 def test_fix_report_clean_leaves_out_flaw_tags():

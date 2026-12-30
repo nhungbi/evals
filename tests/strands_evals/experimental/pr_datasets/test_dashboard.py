@@ -146,7 +146,7 @@ def test_dashboard_reads_case_directories_and_screened_rounds(tmp_path):
             "pr": 2,
             "construction": "patch-reversal",
             "fidelity": 0.9,
-            "tags": ["leftover-hint"],
+            "tags": ["leftover-hint", "port"],
             "leftover_hints": [LeftoverHint(path="README.md", line=3, term="parse", text="parse")],
         }
     )
@@ -193,7 +193,7 @@ def test_dashboard_reads_case_directories_and_screened_rounds(tmp_path):
     assert first["quality judges"] == ["judge: issue clarity 2, test scope 0"]
     assert first["fail-to-pass"] == ["1 test", "t::f"] and first["held-out test set"] == "eligible"
     second = rows[2]["Fix case"]
-    assert (second["status"], second["summary"]) == ("train", "training only"), "a training case isn't unfinished"
+    assert (second["status"], second["summary"]) == ("train", "training only (a port task)"), "not unfinished"
     fields = {f["label"]: f["value"] for f in second["fields"]}
     assert fields["start"] == "patch-reversal at ssssssssssss · Change2Task fidelity 0.9"
     assert fields["leftover hints"] == ["README.md:3 parse"] and fields["held-out test set"] == "a leftover hint"
@@ -219,6 +219,7 @@ def test_dashboard_reads_case_directories_and_screened_rounds(tmp_path):
     assert address_agent["comment 1 · inline · a.py:1"] == "b"
     pushed_grader = tasks["Address-review case, round 0 · push-back"]["grader"]
     assert pushed_grader[0]["label"] == "the comment before it was made wrong"
+    assert [t["title"] for t in next(r for r in data["rows"] if r["number"] == 2)["tasks"]] == ["Port case task_2"]
     assert dashboard._block("x", "a" * (dashboard.TASK_TEXT_CHARS + 5))["text"].endswith("5 more characters cut")
     page = dashboard._page(data)
     assert 'r.url.startsWith("https://github.com/")' in page, "only GitHub URLs become links (not javascript:)"

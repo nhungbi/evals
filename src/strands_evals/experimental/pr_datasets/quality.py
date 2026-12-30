@@ -6,8 +6,9 @@
 - **B3 (external dependency):** the statement links to something the agent can't open: a URL (not a
   loopback one), a code-host link without a scheme, or another issue, outside fenced code. This is
   wider than SWE-rebench V2's B3, which needs the linked content to be essential; it only splits reports.
-- **port:** the statement describes a change already made in another SDK (a ``[PORT]`` issue), so
-  the other SDK's code is the answer. Not one of SWE-rebench V2's tags.
+- **port:** the statement describes a change already made in another SDK (a ``[PORT]`` issue), whose
+  code the checkout holds, so the case is a port task (``FixCase.task``), scored apart from fixes. Not
+  one of SWE-rebench V2's tags.
 - **leftover-hint:** a Change2Task task state still mentions what was undone (in docs, the
   changelog or other code), so the agent can read the answer off the tree.
 
