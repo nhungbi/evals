@@ -30,6 +30,8 @@ from .store import load_records
 
 COMMENT_PREVIEW_CHARS = 280
 STATEMENT_PREVIEW_CHARS = 400
+TASK_TEXT_CHARS = 60_000
+"""A task block (a statement, diff or patch) longer than this is cut, so one large diff can't swell the page."""
 FIRST_TESTS = 5
 LABELS_MODEL = "review-labels --model"
 
@@ -136,6 +138,7 @@ def dashboard_data(
                 "truncated": record.truncated,
                 "split": splits[key].split if key in splits else None,
                 "steps": steps,
+                "tasks": _tasks(fix, by_pr["review"].get(key, []), by_pr["address"].get(key, [])),
                 "rounds": _round_details(by_pr["labels"].get(key), record),
             }
         )
@@ -391,6 +394,77 @@ def _address_cases(cases: list[AddressCase], given: bool) -> dict[str, Any]:
     return _step("Address-review cases", "review", "done", summary, fields)
 
 
+# --- Tasks: each case as the agent gets it (its agent_view) and what only the grader keeps -----------
+
+
+def _tasks(fix: FixCase | None, reviews: list[ReviewCase], addresses: list[AddressCase]) -> list[dict[str, Any]]:
+    tasks = []
+    if fix is not None:
+        view = fix.agent_view()
+        agent = [_block("problem statement", view["problem_statement"])]
+        if "interfaces" in view:
+            agent.append(_block("interface hint", view["interfaces"]))
+        grader = [
+            _block(f"fail-to-pass tests ({len(fix.fail_to_pass)})", "\n".join(fix.fail_to_pass)),
+            _block(f"pass-to-pass tests ({len(fix.pass_to_pass)})", "\n".join(fix.pass_to_pass) or "none"),
+            _block("reference fix (source patch)", fix.source_patch),
+            _block("hidden tests (test patch)", fix.test_patch),
+        ]
+        tasks.append(_task(f"Fix case {fix.case_id}", agent, grader))
+    for review in sorted(reviews, key=lambda c: c.round_index):
+        view = review.agent_view()
+        agent = [
+            _block("title", view["title"]),
+            _block("description", view["description"] or "(empty)"),
+            _block(f"diff at {review.head_sha[:12]}", view["diff"]),
+        ]
+        issues = [
+            f"{i.id} [{i.criterion}{', defect' if i.defect else ''}; from {', '.join(i.producers)}] {i.text}"
+            for i in review.issues
+        ]
+        grader = [_block("issues (the answer key)", "\n\n".join(issues) or "not derived yet (review-cases --model)")]
+        tasks.append(_task(f"Review case, round {review.round_index}", agent, grader))
+    for address in sorted(addresses, key=lambda c: (c.round_index, c.push_back, c.case_id)):
+        shown = address.agent_view()
+        agent = [_block("title", str(shown["title"])), _block("description", str(shown["description"]) or "(empty)")]
+        for n, comment in enumerate(address.comments, 1):
+            where = f"{comment.path}:{comment.line}" if comment.path else "general comment"
+            parts = [f"diff hunk:\n{comment.diff_hunk}"] if comment.diff_hunk else []
+            parts += [f"earlier reply:\n{reply}" for reply in comment.thread] + [comment.body]
+            agent.append(_block(f"comment {n} · {comment.kind} · {where}", "\n\n".join(parts)))
+        if address.push_back:
+            grader = [
+                _block("the comment before it was made wrong", address.original_comment or ""),
+                _block("passes when", "the patch is empty and the reply says why the comment is wrong"),
+            ]
+            kind = f" ({address.push_back_kind})" if address.push_back_kind else ""
+            title = f"Address-review case, round {address.round_index} · push-back{kind}"
+        else:
+            checklist = "\n".join(f"{r.id}: {r.text}" for r in address.requirements)
+            grader = [
+                _block("checklist (RRSJ)", checklist or "not derived yet (address-cases --model)"),
+                _block("developer fix", address.developer_patch or "(tests only)"),
+            ]
+            if address.developer_test_patch:
+                grader.append(_block("developer tests", address.developer_test_patch))
+            if address.resolution_tests is not None:
+                tests = address.resolution_tests.fail_to_pass
+                grader.append(_block(f"resolution tests: fail-to-pass ({len(tests)})", "\n".join(tests)))
+            title = f"Address-review case, round {address.round_index}"
+        tasks.append(_task(title, agent, grader))
+    return tasks
+
+
+def _task(title: str, agent: list[dict[str, str]], grader: list[dict[str, str]]) -> dict[str, Any]:
+    return {"title": title, "agent": agent, "grader": grader}
+
+
+def _block(label: str, text: str) -> dict[str, str]:
+    if len(text) > TASK_TEXT_CHARS:
+        text = text[:TASK_TEXT_CHARS] + f"\n… {len(text) - TASK_TEXT_CHARS} more characters cut"
+    return {"label": label, "text": text}
+
+
 def _split(decision: Any, cutoff: datetime | None) -> dict[str, Any]:
     if cutoff is None:
         return _step("Split", "pr", "not-run", "no --cutoff given", [_field("side", needs="dashboard --cutoff")])
@@ -585,6 +659,13 @@ dl.trail { margin: 6px 0 0 12px; padding-left: 10px; border-left: 2px solid var(
 .comment { font-size: 13px; border-top: 1px solid var(--hair); padding: 8px 0; }
 .comment .who { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .comment .body { white-space: pre-wrap; color: var(--ink2); margin-top: 4px; }
+.task summary { cursor: pointer; margin-top: 8px; color: var(--ink2); font: 600 12px var(--mono); }
+.task .tlabel { margin-top: 8px; color: var(--ink3); font: 500 11px var(--mono); }
+.task pre {
+  margin: 4px 0 0; max-height: 320px; overflow: auto; padding: 8px 10px; white-space: pre-wrap;
+  overflow-wrap: anywhere; font: 12px/1.45 var(--mono); color: var(--ink2); background: var(--bg);
+  border: 1px solid var(--hair); border-radius: var(--r);
+}
 </style>
 <script>
 __THEME__
@@ -739,6 +820,17 @@ function stepBox(s) {
     s.fields.length ? fieldList(s.fields) : null, kinds(s.name));
 }
 
+// A case in full: each part opens to labeled text blocks; a long block scrolls inside its box.
+function taskBox(t) {
+  const part = (title, blocks) => {
+    const d = el("details", {class: "taskpart"}, el("summary", {text: title}));
+    for (const b of blocks) d.append(el("div", {class: "tlabel", text: b.label}), el("pre", {text: b.text}));
+    return d;
+  };
+  return el("div", {class: "stepbox task"}, el("h4", {text: t.title}),
+    part("What the agent gets", t.agent), part("What only the grader keeps", t.grader));
+}
+
 function roundBox(round) {
   const box = el("div", {class: "round"});
   const head = `Round ${round.index} · head ${round.head}` +
@@ -764,6 +856,12 @@ function detail(r) {
     const grid = el("div", {class: "stepgrid"});
     for (const s of r.steps.filter(s => s.lane === lane)) grid.append(stepBox(s));
     td.append(el("h3", {class: "lane", text: title}), grid);
+  }
+  if (r.tasks.length) {
+    td.append(el("h3", {class: "lane", text: "Tasks: what the agent gets and what only the grader keeps"}));
+    const grid = el("div", {class: "stepgrid"});
+    for (const t of r.tasks) grid.append(taskBox(t));
+    td.append(grid);
   }
   if (r.rounds.length) {
     td.append(el("h3", {class: "lane", text: "Review rounds: every comment and what each step decided"}));

@@ -205,6 +205,21 @@ def test_dashboard_reads_case_directories_and_screened_rounds(tmp_path):
     assert rows[1]["Review cases"]["fields"][0]["value"][-1] == "issues: not derived yet (review-cases --model)"
     assert rows[1]["Address-review cases"]["summary"] == "1 case + 1 push-back"
     assert rows[2]["Review rounds"]["summary"] == "no review round"
+    tasks = {t["title"]: t for t in next(r for r in data["rows"] if r["number"] == 1)["tasks"]}
+    assert list(tasks) == [
+        "Fix case task_1",
+        "Review case, round 0",
+        "Address-review case, round 0",
+        "Address-review case, round 0 · push-back",
+    ]
+    assert tasks["Fix case task_1"]["agent"] == [{"label": "problem statement", "text": "Bug"}], "the agent view only"
+    assert tasks["Fix case task_1"]["grader"][0] == {"label": "fail-to-pass tests (1)", "text": "t::f"}
+    assert [b["label"] for b in tasks["Review case, round 0"]["agent"]] == ["title", "description", "diff at h"]
+    address_agent = {b["label"]: b["text"] for b in tasks["Address-review case, round 0"]["agent"]}
+    assert address_agent["comment 1 · inline · a.py:1"] == "b"
+    pushed_grader = tasks["Address-review case, round 0 · push-back"]["grader"]
+    assert pushed_grader[0]["label"] == "the comment before it was made wrong"
+    assert dashboard._block("x", "a" * (dashboard.TASK_TEXT_CHARS + 5))["text"].endswith("5 more characters cut")
     page = dashboard._page(data)
     assert 'r.url.startsWith("https://github.com/")' in page, "only GitHub URLs become links (not javascript:)"
 
