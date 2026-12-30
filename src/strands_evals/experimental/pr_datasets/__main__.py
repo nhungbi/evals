@@ -16,7 +16,7 @@ from strands.decisions import DecisionModel
 from ..._async import run_async
 from .address_review import (
     AddressCase,
-    Requirement,
+    Checklist,
     build_address_cases,
     derive_checklist,
     push_back_cases,
@@ -432,12 +432,14 @@ def _address_cases(args: argparse.Namespace) -> int:
                     case.repo, case.head_sha, args.work / "clones", args.work / "checkouts" / case.case_id
                 )
                 try:
-                    case.requirements, case.process_requirements = _checklist(call, judge, case, tree)
+                    checklist = _checklist(call, judge, case, tree)
                 except Exception as error:  # one case's bad checklist or failed call doesn't end the run
                     logging.warning("case=<%s> | no checklist, skipped: %s", case.case_id, error)
                     counts["skipped with no checklist"] += 1
                     continue
-                counts["requirements left out as about the PR itself"] += len(case.process_requirements)
+                case.requirements, case.process_requirements, case.unaddressed_requirements = checklist
+                counts["requirements left out as about the PR itself"] += len(checklist.process)
+                counts["requirements the developer didn't do, left out"] += len(checklist.unaddressed)
             if runtime is not None and case.developer_test_patch:
                 clone = ensure_clone(case.repo, args.work / "clones")
                 case.resolution_tests = resolution_tests(
@@ -452,9 +454,7 @@ def _address_cases(args: argparse.Namespace) -> int:
     return 0
 
 
-def _checklist(
-    call: StructuredCall, judge: DecisionModel, case: AddressCase, tree: Path
-) -> tuple[list[Requirement], list[Requirement]]:
+def _checklist(call: StructuredCall, judge: DecisionModel, case: AddressCase, tree: Path) -> Checklist:
     return run_async(lambda: derive_checklist(call, judge, case, tree))
 
 

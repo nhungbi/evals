@@ -450,6 +450,10 @@ def _tasks(fix: FixCase | None, reviews: list[ReviewCase], addresses: list[Addre
             if address.process_requirements:
                 left_out = "\n".join(f"{r.id}: {r.text}" for r in address.process_requirements)
                 grader.append(_block("left out: asks only for something done to the PR, not graded", left_out))
+            if address.unaddressed_requirements:
+                not_done = "\n".join(f"{r.id}: {r.text}" for r in address.unaddressed_requirements)
+                label = "left out: the developer didn't do these (partially resolved comments), not graded"
+                grader.append(_block(label, not_done))
             grader.append(_block("developer fix", address.developer_patch or "(tests only)"))
             if address.developer_test_patch:
                 grader.append(_block("developer tests", address.developer_test_patch))

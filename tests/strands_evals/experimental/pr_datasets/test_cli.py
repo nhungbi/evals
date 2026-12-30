@@ -6,7 +6,7 @@ import pytest
 from strands_evals.experimental.pr_datasets import __main__ as cli
 from strands_evals.experimental.pr_datasets import review_cases as rv
 from strands_evals.experimental.pr_datasets import save_records
-from strands_evals.experimental.pr_datasets.address_review import AddressCase, CommentToAddress
+from strands_evals.experimental.pr_datasets.address_review import AddressCase, Checklist, CommentToAddress
 from strands_evals.experimental.pr_datasets.fix_cases import FixInputs
 from strands_evals.experimental.pr_datasets.records import Author, LinkedIssue, PullRequestRecord
 from strands_evals.experimental.pr_datasets.review_comments import ReviewLabels
@@ -266,7 +266,7 @@ def test_address_cases_build_resolution_tests_only_after_a_checklist(tmp_path, m
 
     monkeypatch.setattr(cli, "_checklist", no_checklist)
     assert cli.main(command) == 0 and built == [], "no image builds for a case that gets no checklist"
-    monkeypatch.setattr(cli, "_checklist", lambda *args: ([], []))
+    monkeypatch.setattr(cli, "_checklist", lambda *args: Checklist([], [], []))
     assert cli.main(command) == 0 and built == ["address_1_0"]
 
 

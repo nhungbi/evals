@@ -11,7 +11,9 @@
   to the pull request (rebasing, editing the description), which no patch can meet, so it is left
   out (``AddressCase.process_requirements``). The rest of the checklist is then judged on the
   developer's fix, which must satisfy all of it; a checklist that fails goes back with the failed
-  requirements (Kiro's retry; FineCR doesn't say what it did). Stage 2, a ``DecisionModel``, judges
+  requirements (Kiro's retry; FineCR doesn't say what it did). A requirement only from comments the
+  linker found partially resolved may stay unmet, since the developer did only part of what they
+  ask; it is left out instead (``AddressCase.unaddressed_requirements``). Stage 2, a ``DecisionModel``, judges
   a patch three times, one yes/no question per requirement plus the destructive-change flag; each
   takes a majority. A comment is resolved when all
   its requirements are satisfied and nothing destructive was found; a case is correct when every
@@ -30,6 +32,7 @@ import re
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 from pydantic import BaseModel, Field
 from strands.decisions import DecisionModel, Question
@@ -50,6 +53,7 @@ from .review_cases import (
 )
 from .review_comments import (
     LabeledComment,
+    LinkStatus,
     ReviewLabels,
     ReviewRound,
     classify_questions,
@@ -82,6 +86,8 @@ class CommentToAddress(BaseModel):
     producer: str = "human"
     criterion: str | None = None
     defect: bool | None = None
+    link_status: LinkStatus | None = None
+    """The linker's answer: a partially resolved comment's requirements may stay unmet (``derive_checklist``)."""
 
     def for_agent(self) -> dict[str, object]:
         return self.model_dump(include={"id", "body", "kind", "path", "line", "diff_hunk", "thread"})
@@ -123,6 +129,9 @@ class AddressCase(BaseModel):
     process_requirements: list[Requirement] = Field(default_factory=list)
     """Requirements that only ask for something done to the pull request (``review_comments.PR_REQUESTS``): no patch
     can meet them, so they are kept to read and left out of grading."""
+    unaddressed_requirements: list[Requirement] = Field(default_factory=list)
+    """Requirements from partially resolved comments that the developer's fix doesn't meet: the part of those
+    comments the developer didn't do. Kept to read and left out of grading."""
     resolution_tests: FixCase | None = None
     push_back: bool = False
     push_back_kind: str | None = None
@@ -303,6 +312,7 @@ def _to_address(c: LabeledComment) -> CommentToAddress:
         producer=producer_of(f.author.type),
         criterion=c.criterion,
         defect=c.defect,
+        link_status=c.link.status if c.link else None,
     )
 
 
@@ -401,14 +411,29 @@ def checklist_errors(requirements: Sequence[_RequirementOut], comments: Sequence
     return errors
 
 
+class Checklist(NamedTuple):
+    """``derive_checklist``'s result.
+
+    Attributes:
+        requirements: What the agent's patch is graded on.
+        process: Requirements that only ask for something done to the pull request (``process_question``).
+        unaddressed: Requirements only from partially resolved comments that the developer's fix doesn't meet.
+    """
+
+    requirements: list[Requirement]
+    process: list[Requirement]
+    unaddressed: list[Requirement]
+
+
 async def derive_checklist(
     call: StructuredCall, judge: DecisionModel, case: AddressCase, tree: Path | None = None
-) -> tuple[list[Requirement], list[Requirement]]:
+) -> Checklist:
     """FineCR's stage 1 (``call``, an agent), each requirement labeled by ``judge`` (``label_requirement``), then
-    ``judge`` must find every requirement left in met by the developer's fix.
+    ``judge`` must find the requirements left in met by the developer's fix.
 
-    Returns:
-        The requirements to grade, and those that only ask for something done to the pull request.
+    A requirement whose comments the linker all found partially resolved may stay unmet: the developer did only part
+    of what such a comment asks, so it is set aside (``Checklist.unaddressed``) instead of failing the check, as long
+    as the fix meets some requirement.
 
     Raises:
         ValueError: The fix is too large to judge, every requirement is about the pull request, or no checklist
@@ -417,6 +442,7 @@ async def derive_checklist(
     if len(case.developer_fix) > MAX_PATCH_CHARS:  # judge_patch wouldn't judge it, so no checklist could pass
         raise ValueError(f"case=<{case.case_id}> | the developer's fix is too large to judge")
     prompt = _checklist_prompt(case)
+    partly = {c.id for c in case.comments if c.link_status == "partially resolved"}
     feedback = ""
     problems: list[str] = []
     for _ in range(CHECKLIST_ATTEMPTS):
@@ -430,14 +456,18 @@ async def derive_checklist(
             verdict = await judge_patch(
                 judge, case.model_copy(update={"requirements": requirements}), case.developer_fix, tree
             )
-            failed = [r.id for r in requirements if r.id not in verdict.satisfied]
-            if not failed and not verdict.destructive:
-                return requirements, [r for r, process in labeled if process]
-            problems = [
-                f"the developer's fix doesn't satisfy {failed}"
-                if failed
-                else "the developer's fix was called destructive"
-            ]
+            unmet = [r for r in requirements if r.id not in verdict.satisfied]
+            unaddressed = [r for r in unmet if set(r.comment_ids) <= partly]
+            failed = [r.id for r in unmet if r not in unaddressed]
+            if failed:
+                problems = [f"the developer's fix doesn't satisfy {failed}"]
+            elif verdict.destructive:
+                problems = ["the developer's fix was called destructive"]
+            elif len(unaddressed) == len(requirements):
+                problems = ["the developer's fix satisfies no requirement"]
+            else:
+                met = [r for r in requirements if r not in unaddressed]
+                return Checklist(met, [r for r, process in labeled if process], unaddressed)
         feedback = "\n\nYour last checklist had these problems; return a corrected one:\n- " + "\n- ".join(problems)
     raise ValueError(f"case=<{case.case_id}> | no valid checklist: {problems}")
 

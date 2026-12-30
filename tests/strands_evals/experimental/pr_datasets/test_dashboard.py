@@ -241,6 +241,7 @@ def test_tasks_show_what_was_left_out_as_about_the_pr_itself():
         comments=[CommentToAddress(id="c", body="b", kind="discussion")], developer_patch="", merged_at="",
         requirements=[Requirement(id="Q1", text="the test passes", comment_ids=["c"], criterion=validity)],
         process_requirements=[Requirement(id="Q2", text="the branch is rebased", comment_ids=["c"])],
+        unaddressed_requirements=[Requirement(id="Q3", text="a release note says so", comment_ids=["c"])],
     )  # fmt: skip
 
     tasks = {
@@ -251,6 +252,8 @@ def test_tasks_show_what_was_left_out_as_about_the_pr_itself():
     assert tasks["Review case, round 0"][left_out] == "R2 rebase onto main"
     assert tasks["Address-review case, round 0"]["checklist (RRSJ)"] == f"Q1 [{validity}]: the test passes"
     assert tasks["Address-review case, round 0"][left_out] == "Q2: the branch is rebased"
+    not_done = "left out: the developer didn't do these (partially resolved comments), not graded"
+    assert tasks["Address-review case, round 0"][not_done] == "Q3: a release note says so"
     lines = dashboard._review_cases([review], True)["fields"][0]["value"]
     assert lines[-2:] == ["R1: fix the test", "R2 (left out, about the PR itself): rebase onto main"]
 

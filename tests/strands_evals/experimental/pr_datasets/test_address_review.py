@@ -186,6 +186,8 @@ def test_build_address_cases_limits_the_fix_to_the_commented_file(pr, tmp_path):
     assert "test_none" in case.developer_test_patch and "test_none" in case.developer_fix
     assert case.context == ["rev: about d0"], "another bot's report isn't context"
     assert set(case.agent_view()) == {"case_id", "title", "description", "comments"}
+    assert case.comments[0].link_status == "resolved"
+    assert "link_status" not in case.agent_view()["comments"][0], "the linker's answer stays with the grader"
     assert "criterion" not in case.agent_view()["comments"][0]
 
 
@@ -251,15 +253,15 @@ def test_derive_checklist_requires_the_developer_fix_to_pass():
     call = Scripted(_Checklist=[one, one])
     judge = ItemLabeler({"Q2": {"criterion": "Naming clarity"}}, rest=Decider(*fails, *passes))
 
-    requirements, process = run_async(lambda: ar.derive_checklist(call, judge, _case()))
+    requirements, process, unaddressed = run_async(lambda: ar.derive_checklist(call, judge, _case()))
 
     assert [(r.id, r.criterion) for r in requirements] == [
         ("Q1", "Edge cases & failure scenarios"),
         ("Q2", "Naming clarity"),
     ], "Q2's own criterion; Q1 got none, so its comment's"
-    assert process == []
+    assert process == [] and unaddressed == []
     retry = [p for name, p in call.calls if name == "_Checklist"][1]
-    assert "the developer's fix doesn't satisfy ['Q2']" in retry
+    assert "the developer's fix doesn't satisfy ['Q2']" in retry, "a comment with no linker answer must be met in full"
 
 
 def test_requirements_about_the_pr_are_left_out_before_the_developer_fix_is_judged():
@@ -273,7 +275,7 @@ def test_requirements_about_the_pr_are_left_out_before_the_developer_fix_is_judg
     rest = Decider(*[_judgments({"Q1"}, ids=("Q1",))] * 3)
     judge = ItemLabeler({"Q2": {"process": True}}, rest=rest)
 
-    requirements, process = run_async(lambda: ar.derive_checklist(Scripted(_Checklist=[checklist]), judge, _case()))
+    requirements, process, _ = run_async(lambda: ar.derive_checklist(Scripted(_Checklist=[checklist]), judge, _case()))
 
     assert [r.id for r in requirements] == ["Q1"] and [r.id for r in process] == ["Q2"]
     assert rest.calls[0][1] == ["req0", "destructive"], "the developer's fix is judged on Q1 alone"
@@ -285,6 +287,34 @@ def test_requirements_about_the_pr_are_left_out_before_the_developer_fix_is_judg
         run_async(
             lambda: ar.derive_checklist(Scripted(_Checklist=[only]), ItemLabeler({"Q2": {"process": True}}), _case())
         )
+
+
+def test_what_a_partly_resolved_comment_asked_and_the_developer_left_undone_is_set_aside():
+    """harness-sdk #7155 round 0: Strandly's summary, partially resolved, also asked for a log line the developer never
+    added, so every checklist failed the developer check and the case was lost."""
+    done = _comment("c1", body="this map duplicates _MEDIA_MIME_TYPES").model_copy(update={"link_status": "resolved"})
+    partly = _comment("c2", body="share the map, and log dropped location media")
+    partly = partly.model_copy(update={"link_status": "partially resolved"})
+    checklist = {
+        "requirements": [
+            {"id": "Q1", "text": "the map is defined once", "comment_ids": ["c1", "c2"]},
+            {"id": "Q2", "text": "dropped location media is logged", "comment_ids": ["c2"]},
+        ]
+    }
+    call = Scripted(_Checklist=[checklist])
+    judge = ItemLabeler({}, rest=Decider(*[_judgments({"Q1"})] * 3))
+
+    requirements, process, unaddressed = run_async(
+        lambda: ar.derive_checklist(call, judge, _case(comments=[done, partly]))
+    )
+
+    assert [r.id for r in requirements] == ["Q1"] and [r.id for r in unaddressed] == ["Q2"] and process == []
+    assert len(call.calls) == 1, "set aside, not sent back"
+
+    only = {"requirements": [checklist["requirements"][1]]}
+    judge = ItemLabeler({}, rest=Decider(*[_judgments(set(), ids=("Q2",))] * 9))
+    with pytest.raises(ValueError, match="satisfies no requirement"):
+        run_async(lambda: ar.derive_checklist(Scripted(_Checklist=[only] * 3), judge, _case(comments=[partly])))
 
 
 def test_a_comment_with_no_requirement_left_is_not_resolved():
