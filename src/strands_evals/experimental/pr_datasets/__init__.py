@@ -17,6 +17,7 @@ from .environment import (
     EnvironmentSpec,
     check_environment,
 )
+from .evaluators import AddressEvaluator, FixTestsEvaluator, ReviewEvaluator
 from .fix_cases import FixCase, FixGrade, build_fix_case, check_case, grade_fix, judge_fix_case
 from .github import GitHubClient, GitHubError
 from .judges import llm_judge
@@ -61,6 +62,7 @@ from .tagger import classify_author, tag_records
 
 __all__ = [
     "AddressCase",
+    "AddressEvaluator",
     "AddressGrade",
     "AddressReport",
     "AgentResponse",
@@ -77,6 +79,7 @@ __all__ = [
     "FixCase",
     "FixGrade",
     "FixReport",
+    "FixTestsEvaluator",
     "GeneratedComment",
     "GitHubClient",
     "GitHubError",
@@ -91,6 +94,7 @@ __all__ = [
     "Review",
     "ReviewCase",
     "ReviewComment",
+    "ReviewEvaluator",
     "ReviewLabels",
     "ReviewReport",
     "ReviewRound",

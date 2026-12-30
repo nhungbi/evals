@@ -59,6 +59,7 @@ from strands.types.exceptions import StructuredOutputException
 
 from ...case import Case
 from ...evaluators._judge_tools import JudgeToolGuard
+from ...types.evaluation import EvaluationData
 from .environment import ensure_clone, ensure_commit, export_tree, pre_merge_sha
 from .fix_cases import keyed_hash
 from .records import AuthorType, PullRequestRecord
@@ -165,14 +166,23 @@ class ReviewCase(BaseModel):
         return {"case_id": self.case_id, "title": self.title, "description": self.body, "diff": self.diff}
 
     def to_case(self) -> Case[dict[str, str], list[dict[str, Any]]]:
-        """A ``strands_evals.Case``: the agent view as input, the issues (or the reference) as expected output."""
+        """A ``strands_evals.Case``: the agent view as input, the issues (or the reference) as expected output, and the
+        rest of the case in ``metadata`` for the grader (``ReviewEvaluator``); the diff, in the input, isn't repeated
+        there. The optimizer's proposers see only the input."""
         expected = [i.model_dump() for i in self.issues] or [c.model_dump() for c in self.reference]
         return Case(
             name=self.case_id,
             input=self.agent_view(),
             expected_output=expected,
-            metadata=self.model_dump(exclude={"diff", "issues", "title", "body"}),
+            metadata=self.model_dump(mode="json", exclude={"diff", "title", "body"}),
         )
+
+    @classmethod
+    def from_case(cls, case: Case[Any, Any] | EvaluationData[Any, Any]) -> "ReviewCase":
+        """The review case back from its ``to_case()``, or from the ``EvaluationData`` an evaluator gets."""
+        view = case.input
+        fields = {"title": view["title"], "body": view["description"], "diff": view["diff"]}
+        return cls.model_validate({**(case.metadata or {}), **fields})
 
 
 def review_case_id(repo: str, pr: int, round_index: int) -> str:

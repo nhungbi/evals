@@ -32,12 +32,14 @@ import re
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from pydantic import BaseModel, Field
 from strands.decisions import DecisionModel, Question
 from strands.types.exceptions import StructuredOutputException
 
+from ...case import Case
+from ...types.evaluation import EvaluationData
 from .environment import ContainerRuntime, ensure_clone, ensure_commit, export_tree, pre_merge_sha, spec_for
 from .fix_cases import RERUNS, FixCase, FixGrade, classify_tests, grade_fix, is_test_module, is_test_path, run_states
 from .records import AuthorType, PullRequestRecord
@@ -150,6 +152,21 @@ class AddressCase(BaseModel):
             "description": self.body,
             "comments": [c.for_agent() for c in self.comments],
         }
+
+    def to_case(self) -> Case[dict[str, object], list[dict[str, Any]]]:
+        """A ``strands_evals.Case``: the agent view as input, the checklist as expected output, and the whole case in
+        ``metadata`` for the grader (``AddressEvaluator``). The optimizer's proposers see only the input."""
+        return Case(
+            name=self.case_id,
+            input=self.agent_view(),
+            expected_output=[r.model_dump() for r in self.requirements],
+            metadata=self.model_dump(mode="json"),
+        )
+
+    @classmethod
+    def from_case(cls, case: Case[Any, Any] | EvaluationData[Any, Any]) -> "AddressCase":
+        """The address case back from its ``to_case()``, or from the ``EvaluationData`` an evaluator gets."""
+        return cls.model_validate(case.metadata or {})
 
 
 class AgentResponse(BaseModel):

@@ -25,10 +25,12 @@ import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from ...case import Case
+from ...types.evaluation import EvaluationData
 from .environment import (
     REPO_DIR,
     RUNNER_USER,
@@ -181,6 +183,21 @@ class FixCase(BaseModel):
         if hint := self.interface_hint:
             view["interfaces"] = hint
         return view
+
+    def to_case(self) -> Case[dict[str, str], str]:
+        """A ``strands_evals.Case``: the agent view as input, the reference fix as expected output, and the whole case
+        in ``metadata`` for the grader (``FixTestsEvaluator``). The optimizer's proposers see only the input."""
+        return Case(
+            name=self.case_id,
+            input=self.agent_view(),
+            expected_output=self.source_patch,
+            metadata=self.model_dump(mode="json"),
+        )
+
+    @classmethod
+    def from_case(cls, case: Case[Any, Any] | EvaluationData[Any, Any]) -> "FixCase":
+        """The fix case back from its ``to_case()``, or from the ``EvaluationData`` an evaluator gets."""
+        return cls.model_validate(case.metadata or {})
 
 
 class FixGrade(BaseModel):
