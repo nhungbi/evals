@@ -190,7 +190,7 @@ def pr_clone(tmp_path):
     return repo, c1, c_b, c2, _git(repo, "rev-parse", "HEAD")
 
 
-def _labeled(pr_clone, monkeypatch, screener_answer=True):
+def _labeled(pr_clone, monkeypatch, screener_answer=True, criterion="Edge cases & failure scenarios"):
     clone, c1, c_b, c2, merge = pr_clone
     monkeypatch.setattr(rc, "ensure_clone", lambda repo, clones: clone)
     record = _record(
@@ -209,7 +209,7 @@ def _labeled(pr_clone, monkeypatch, screener_answer=True):
         return {"actionable": False if own_text == "Looks good" else screener_answer}
 
     screener = ScriptedModel(screen)
-    classifier = ScriptedModel(lambda s, q: {"criterion": "Edge cases & failure scenarios", "defect": True})
+    classifier = ScriptedModel(lambda s, q: {"criterion": criterion, "defect": True})
     linker = ScriptedModel(
         lambda s, q: {"status": "resolved", **{k: c2[:12] in q[k]["question"] for k in q if k.startswith("commit_")}}
     )
@@ -231,13 +231,14 @@ def test_label_record_screens_classifies_links_and_checks_strandly(pr_clone, mon
         True,
     )
     # The inline comment's candidates are only the commits that touch a.py, in order.
-    assert human.link.candidates == [c2] and human.link.commits == [c2] and human.link.acted_on
+    assert human.link.candidates == [c_b, c2], "c_b changes another of the PR's files, so it's a candidate"
+    assert human.link.commits == [c2] and human.link.acted_on
     assert human.compliance is None
     strandly = comments["s1"].compliance
     assert strandly.fix_lines == 2 and strandly.kept_at_merge == 1.0 and strandly.kept_on_main == 1.0
     assert len(screener.calls) == 3 and len(classifier.calls) == 2 and len(linker.calls) == 2
     state = linker.calls[0][0]
-    assert "if x is None" in state and "UNRELATED" not in state
+    assert "if x is None" in state and "+UNRELATED = 1" in state, "another PR file shows too, cut to 150 lines"
     online = reports.online_report([labels])
     assert {k: (v.acted_on, v.actionable) for k, v in online.strandly_by_severity.items()} == {"important": (1, 1)}
     assert online.strandly_compliance.comments == 1 and online.strandly_compliance.mean_fix_lines == 2
@@ -256,7 +257,7 @@ def test_without_a_model_each_eligible_comment_gets_its_linker_candidates(pr_clo
     labels = rc.label_record(record, clone.parent / "clones", None, modern_ref="main")
 
     comments = {c.feedback.id: c for c in labels.rounds[0].comments}
-    assert comments["h1"].link == rc.Link(candidates=[c2]), "candidates by rule, no linker answer yet"
+    assert comments["h1"].link == rc.Link(candidates=[c_b, c2]), "candidates by rule, no linker answer yet"
     assert comments["own"].link is None, "a comment the eligibility rule drops gets none"
     unlinked = comments["h1"].model_copy(update={"actionable": True, "dropped": "fits no criterion"})
     labels.rounds[0].comments = [unlinked]
@@ -283,6 +284,22 @@ def test_a_request_about_the_pr_itself_is_not_actionable():
     assert "rebasing" in rc.PR_REQUESTS and "a test that refers to an issue" in rc.process_question("x")["question"]
     comment = rc.classify_questions()["criterion"]["question"]
     assert comment.startswith("Which criterion matches the comment's main request? Classify"), "comments as before"
+
+
+def test_a_comment_that_fits_no_criterion_is_kept_and_linked(pr_clone, monkeypatch):
+    """Evals #687 round 0: three of nine human requests (remove an example, shorten a docstring) fit none of the 14
+    criteria; FineCR drops them, here they stay with no criterion."""
+    labels, (_, _, linker), _ = _labeled(pr_clone, monkeypatch, criterion=rc.NO_CRITERION)
+
+    kept = [c for _, comments in labels.acted_on() for c in comments]
+    assert {c.feedback.id for c in kept} == {"h1", "s1"} and linker.calls, "linked like any other comment"
+    assert {(c.criterion, c.category) for c in kept} == {(None, None)}
+
+
+def test_a_comment_that_only_points_at_other_comments_is_not_actionable():
+    """Harness-sdk #7155: "@strandly-the-agent Address the findings" passed the screener; with no criterion to drop
+    it at, it would join the answer key."""
+    assert 'only asks the author to act on other comments ("address the findings")' in rc.SCREEN_QUESTION["question"]
 
 
 def test_uncertain_screener_answer_is_not_actionable(pr_clone, monkeypatch):
@@ -363,7 +380,7 @@ def test_candidates_are_made_after_the_comment_and_include_files_the_pr_reverted
     )
     assert rc.link_candidates(reply, round_, repo, times) == ([], False), "c2 was committed before the reply"
     revert = reply.model_copy(update={"body": "drop tmp.py", "created_at": _at(5), "path": "tmp.py"})
-    assert rc.link_candidates(revert, round_, repo, times) == ([c3], False)
+    assert rc.link_candidates(revert, round_, repo, times) == ([c2, c3], False), "its own file and the PR's"
 
 
 def test_step_diffs_cancel_out_main_merged_into_the_pr(tmp_path):
@@ -537,15 +554,18 @@ def _test_only_fix(tmp_path):
     return repo, round_, {c1: _at(0), other: _at(10), fix: _at(20)}, fix, ask
 
 
-def test_an_inline_comment_can_be_resolved_in_a_test_file(tmp_path):
-    """A requested test lands in a test file, not the commented one (harness-sdk #7206's comment on _mime.py)."""
+def test_an_inline_comment_can_be_resolved_in_another_of_the_prs_files(tmp_path):
+    """A requested test lands in a test file (harness-sdk #7206's comment on _mime.py), and a fix asked for
+    "elsewhere in the code" in another source file (evals #687 round 0, fixed in b215d452)."""
     repo, round_, times, fix, ask = _test_only_fix(tmp_path)
+    other = round_.later_commits[0]
 
     candidates, _ = rc.link_candidates(ask, round_, repo, times)
-    state = rc.link_state(_record([_commit(round_.head_sha, 0)]), round_, rc.LabeledComment(feedback=ask), [fix], repo)
+    record = _record([_commit(round_.head_sha, 0)])
+    state = rc.link_state(record, round_, rc.LabeledComment(feedback=ask), candidates, repo)
 
-    assert candidates == [fix], "a step that changes only another source file isn't a candidate"
-    assert "test_parse_none" in state and "notes.py" not in state
+    assert candidates == [other, fix], "a step that changes another of the PR's files is a candidate too"
+    assert "test_parse_none" in state and "+n = 2" in state
 
 
 def test_compliance_counts_a_test_only_fix_of_an_inline_comment(tmp_path):

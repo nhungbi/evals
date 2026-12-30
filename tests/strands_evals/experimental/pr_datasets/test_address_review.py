@@ -170,7 +170,7 @@ class FakeRuntime:
         return subprocess.CompletedProcess([], 1, stdout=stdout, stderr="")
 
 
-def test_build_address_cases_limits_the_fix_to_the_commented_file(pr, tmp_path):
+def test_build_address_cases_takes_the_fix_from_the_linked_commits(pr, tmp_path):
     record, labels, labeled, (c1, c2, c3) = pr
     bot = labeled("b0", kind="discussion", link=None, dropped="written by a bot other than Strandly", created=2)
     bot.feedback.author = Author(login="codecov[bot]", type=AuthorType.OTHER_BOT)
@@ -181,7 +181,8 @@ def test_build_address_cases_limits_the_fix_to_the_commented_file(pr, tmp_path):
     )
 
     assert case.head_sha == c1 and [c.id for c in case.comments] == ["i1"]
-    assert "a.py" in case.developer_patch and "b.py" not in case.developer_patch
+    assert "a.py" in case.developer_patch and "+B = 2" in case.developer_patch, "the linked commit's other file"
+    assert "B = 3" not in case.developer_patch, "a later commit nobody linked isn't in the fix"
     assert "test_none" not in case.developer_patch and case.resolution_tests is None
     assert "test_none" in case.developer_test_patch and "test_none" in case.developer_fix
     assert case.context == ["rev: about d0"], "another bot's report isn't context"

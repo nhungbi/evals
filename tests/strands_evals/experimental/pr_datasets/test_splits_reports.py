@@ -234,7 +234,7 @@ def test_online_report_counts_screened_linked_comments_in_used_rounds():
             commits=["c"] if acted else [],
             candidates=[] if acted is None else ["c"],
         )
-        # A comment that fits no criterion is dropped before linking, so it has no link.
+        # A comment the linker never saw (no link, e.g. its labeling failed) isn't counted.
         return LabeledComment(feedback=feedback, actionable=True, criterion=criterion, link=link if criterion else None)
 
     used = ReviewRound(

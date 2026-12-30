@@ -14,12 +14,14 @@ Follows FineCR (arXiv 2612.01019), which publishes its method and criteria but n
   implies a change. An ``Uncertain`` answer counts as not actionable, as in FineCR. A comment that
   only asks for something done to the pull request (rebasing, editing its description) is not
   actionable (Kiro's rule); review and address cases leave out such parts of other comments.
-- **Criterion labeler (FineCR 3.4, Table 2):** one of the 14 criteria, or none (dropped), plus a
-  defect flag for the defects-only score (LangChain's subset, plan row 13).
-- **Linker (FineCR 3.5):** candidates are the PR's later commits that change a file the comment
-  can be resolved in: for an inline comment its file or a test file, with its file's diff whole
-  (FineCR shows only that one, which can't show a test the reviewer asked for); for a general
-  comment the PR's files. Other files' diffs are cut to 150 lines. The LLM answers resolved,
+- **Criterion labeler (FineCR 3.4, Table 2):** one of the 14 criteria, or none, plus a defect flag
+  for the defects-only score (LangChain's subset, plan row 13). FineCR drops a comment that fits
+  none; it is kept here with no criterion (Kiro's change): on evals #687 round 0, three of nine
+  human requests (remove an example, shorten a docstring) fit none.
+- **Linker (FineCR 3.5):** candidates are the PR's later commits that change one of the PR's files
+  (FineCR takes every later commit), or an inline comment's own file; an inline comment's file
+  shows whole (FineCR shows only that one, which can't show a requested test or a fix "elsewhere
+  in the code"), and other files' diffs are cut to 150 lines. The LLM answers resolved,
   partially resolved or not resolved, and which candidates did it, from evidence in the diff
   rather than topic overlap.
 - **Compliance check (plan, Martian's planned checks; Kiro's measures):** for acted-on Strandly
@@ -46,7 +48,6 @@ from strands.decisions import DecisionModel, Question, Uncertain
 
 from ..._async import run_async
 from .environment import commit_date, ensure_clone, ensure_commit, pre_merge_sha
-from .fix_cases import is_test_path
 from .records import Author, AuthorType, PullRequestRecord
 
 logger = logging.getLogger(__name__)
@@ -530,7 +531,8 @@ SCREEN_QUESTION: Question = {
         f"pull request rather than to the repository's files: {PR_REQUESTS}. Also answer false for a "
         "follow-up that only confirms a "
         "fix, acknowledges a clarification, or says a parent comment was wrong, too broad, "
-        "pre-existing, already addressed or out of scope, unless it raises a new distinct issue."
+        "pre-existing, already addressed or out of scope, and for a comment that only asks the author to act "
+        'on other comments ("address the findings"), unless it raises a new distinct issue.'
     ),
     "choices": "boolean",
 }
@@ -672,13 +674,11 @@ def link_candidates(
 
 
 def fix_files(clone: Path, round_: ReviewRound, comment: Feedback, sha: str) -> set[str]:
-    """Files step ``sha`` changed that can resolve ``comment``: an inline comment's own file (even one the merged
-    PR no longer changes) and the PR's test files, since a requested test lands in one; the PR's files for a
-    general comment."""
-    if comment.kind == "inline" and comment.path:
-        changed = _step_files(clone, round_, sha, sorted({*round_.pr_files, comment.path}))
-        return {p for p in changed if p == comment.path or is_test_path(p)}
-    return _step_files(clone, round_, sha, round_.pr_files)
+    """Files step ``sha`` changed that can resolve ``comment``: the PR's files, and an inline comment's own file
+    even when the merged PR no longer changes it. A fix can land in another file than the one commented on: a
+    requested test, or evals #687 round 0's "for this and elsewhere in the code" docstring fix (b215d452)."""
+    paths = {*round_.pr_files, comment.path} if comment.kind == "inline" and comment.path else set(round_.pr_files)
+    return _step_files(clone, round_, sha, sorted(paths))
 
 
 def link_state(
@@ -686,7 +686,7 @@ def link_state(
 ) -> str:
     """FineCR's linker input: the PR, the comment with its file, line and criterion, and each candidate's diff.
 
-    An inline comment gets its file's diff whole and the test files' diffs cut like a general comment's.
+    An inline comment gets its file's diff whole and the other files' diffs cut like a general comment's.
     """
     feedback = comment.feedback
     by_sha = {c.sha: c for c in record.commits}
@@ -703,8 +703,8 @@ def link_state(
         base = round_.step_base(sha)
         if feedback.kind == "inline" and feedback.path:
             diff = _git(clone, "diff", base, sha, "--", feedback.path)
-            if tests := sorted(fix_files(clone, round_, feedback, sha) - {feedback.path}):
-                diff += _cut_file_diffs(_git(clone, "diff", base, sha, "--", *tests), MAX_GENERAL_FILE_DIFF_LINES)
+            if others := sorted(fix_files(clone, round_, feedback, sha) - {feedback.path}):
+                diff += _cut_file_diffs(_git(clone, "diff", base, sha, "--", *others), MAX_GENERAL_FILE_DIFF_LINES)
         else:
             diff = _cut_file_diffs(_git(clone, "diff", base, sha, "--", *round_.pr_files), MAX_GENERAL_FILE_DIFF_LINES)
         blocks.append(f"<candidate>\n{header}\n<diff>\n{diff}\n</diff>\n</candidate>")
@@ -870,10 +870,7 @@ async def label_comment(
         comment.dropped = "not actionable"
         return
     comment.criterion, comment.defect = await classify(labelers.classifier, state)
-    if comment.criterion is None:
-        comment.dropped = "fits no criterion"
-        return
-    comment.category = CRITERIA[comment.criterion][0]
+    comment.category = CRITERIA[comment.criterion][0] if comment.criterion else None
     candidates = pending.candidates
     comment.link = await link(labelers.linker, link_state(record, round_, comment, candidates, clone), candidates)
     comment.link.candidates_cut = pending.candidates_cut
