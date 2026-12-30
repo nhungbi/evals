@@ -104,8 +104,13 @@ class JudgeVerdict(BaseModel):
 
 
 def llm_judge(model_id: str) -> DecisionModel:
-    """A Bedrock model as a decision model, with strict tool use so answers fit the choices."""
-    return LLMDecisionModel(model=BedrockModel(model_id=model_id, strict_tools=True), system_prompt=TASK_CONTEXT)
+    """A Bedrock model as a decision model, with strict tool use so answers fit the choices.
+
+    Bedrock's GPT models other than gpt-oss reject the decision schema in strict mode (OpenAI's strict mode
+    needs every property required, and an ``Uncertain`` answer's ``reason`` isn't), so they run without it.
+    """
+    strict = "openai.gpt-" not in model_id or "gpt-oss" in model_id
+    return LLMDecisionModel(model=BedrockModel(model_id=model_id, strict_tools=strict), system_prompt=TASK_CONTEXT)
 
 
 def judge_state(statement: str, source_patch: str, test_patch: str) -> str:

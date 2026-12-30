@@ -296,6 +296,14 @@ def test_judge_state_fields_cant_close_their_tags():
     assert "You review" not in state and "You review" in llm_judge("m")._system_prompt
 
 
+def test_llm_judge_turns_strict_tools_off_only_for_bedrock_gpt_models():
+    def strict(model_id):
+        return llm_judge(model_id)._model.get_config()["strict_tools"]
+
+    assert not strict("us.openai.gpt-6-luna"), "its strict mode rejects the decision schema"
+    assert strict("openai.gpt-oss-120b-1:0") and strict("us.anthropic.claude-sonnet-5-6") and strict("zai.glm-4.7")
+
+
 class FailingDecisionModel(DecisionModel):
     async def _ask(self, state, questions, **kwargs):
         raise StructuredOutputException("model declined")
