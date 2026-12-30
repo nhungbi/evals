@@ -139,7 +139,9 @@ def main(argv: list[str] | None = None) -> int:
     cases.add_argument("--work", type=Path, required=True, help="directory for clones and checkouts")
     cases.add_argument("--out", type=Path, required=True, help="directory to save one JSON file per case in")
     cases.add_argument(
-        "--model", help="Bedrock model ID that turns each case's comments into issues (FineCR stage 1), once per case"
+        "--model",
+        help="Bedrock model ID that turns each case's comments into issues (FineCR stage 1, an agent) and labels each "
+        "issue (as an LLMDecisionModel), once per case",
     )
     address = commands.add_parser(
         "address-cases",
@@ -151,8 +153,8 @@ def main(argv: list[str] | None = None) -> int:
     address.add_argument("--out", type=Path, required=True, help="directory to save one JSON file per case in")
     address.add_argument(
         "--model",
-        help="Bedrock model ID that writes each case's requirement checklist (RRSJ stage 1, an agent) and checks "
-        "it on the developer's fix (as an LLMDecisionModel), once per case",
+        help="Bedrock model ID that writes each case's requirement checklist (RRSJ stage 1, an agent), labels each "
+        "requirement and checks the checklist on the developer's fix (as an LLMDecisionModel), once per case",
     )
     address.add_argument(
         "--runtime", help="docker-compatible CLI; with it, the linked commits' tests are validated as resolution tests"
@@ -376,8 +378,9 @@ def _review_cases(args: argparse.Namespace) -> int:
         sys.stderr.write(f"no records in {args.store}; run `mine` first\n")
         return 1
     call = agent_call(args.model) if args.model else None
+    labeler = llm_judge(args.model) if args.model else None
     args.out.mkdir(parents=True, exist_ok=True)
-    built = failed = 0
+    built = failed = left_out = 0
     for path in sorted(args.labels.glob("*.json")):
         labels = ReviewLabels.model_validate_json(path.read_text())
         record = records.get((labels.repo, labels.pr))
@@ -385,17 +388,19 @@ def _review_cases(args: argparse.Namespace) -> int:
             sys.stderr.write(f"no record for {labels.repo}#{labels.pr} in {args.store}; skipped\n")
             continue
         for case in build_review_cases(labels, record, args.work / "clones"):
-            if call is not None:
+            if call is not None and labeler is not None:
                 tree = checkout(case, args.work / "clones", args.work / "checkouts" / case.case_id)
                 try:
-                    case.issues = _derive(call, case, tree)
+                    case.issues, case.process_issues = _derive(call, labeler, case, tree)
                 except Exception as error:  # one case's bad issue list or failed call doesn't end the run
                     logging.warning("case=<%s> | no issue list, skipped: %s", case.case_id, error)
                     failed += 1
                     continue
+                left_out += len(case.process_issues)
             (args.out / f"{case.case_id}.json").write_text(case.model_dump_json(indent=2))
             built += 1
     note = f"; {failed} skipped with no issue list" if failed else ""
+    note += f"; issues left out as requests about the PR itself: {left_out}" if left_out else ""
     sys.stdout.write(
         f"saved {built} review cases in {args.out}{note}{'' if call else ' (no issues without --model)'}\n"
     )
@@ -427,11 +432,12 @@ def _address_cases(args: argparse.Namespace) -> int:
                     case.repo, case.head_sha, args.work / "clones", args.work / "checkouts" / case.case_id
                 )
                 try:
-                    case.requirements = _checklist(call, judge, case, tree)
+                    case.requirements, case.process_requirements = _checklist(call, judge, case, tree)
                 except Exception as error:  # one case's bad checklist or failed call doesn't end the run
                     logging.warning("case=<%s> | no checklist, skipped: %s", case.case_id, error)
                     counts["skipped with no checklist"] += 1
                     continue
+                counts["requirements left out as about the PR itself"] += len(case.process_requirements)
             if runtime is not None and case.developer_test_patch:
                 clone = ensure_clone(case.repo, args.work / "clones")
                 case.resolution_tests = resolution_tests(
@@ -446,12 +452,16 @@ def _address_cases(args: argparse.Namespace) -> int:
     return 0
 
 
-def _checklist(call: StructuredCall, judge: DecisionModel, case: AddressCase, tree: Path) -> list[Requirement]:
+def _checklist(
+    call: StructuredCall, judge: DecisionModel, case: AddressCase, tree: Path
+) -> tuple[list[Requirement], list[Requirement]]:
     return run_async(lambda: derive_checklist(call, judge, case, tree))
 
 
-def _derive(call: StructuredCall, case: ReviewCase, tree: Path) -> list[Issue]:
-    return run_async(lambda: derive_issues(call, case, tree))
+def _derive(
+    call: StructuredCall, labeler: DecisionModel, case: ReviewCase, tree: Path
+) -> tuple[list[Issue], list[Issue]]:
+    return run_async(lambda: derive_issues(call, labeler, case, tree))
 
 
 def _dashboard(args: argparse.Namespace) -> int:

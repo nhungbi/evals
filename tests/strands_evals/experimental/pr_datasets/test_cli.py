@@ -219,6 +219,30 @@ def test_repo_names_match_in_any_case_and_by_an_old_name(tmp_path, capsys):
     assert "(it has strands-agents/harness-sdk)" in capsys.readouterr().err
 
 
+def test_review_cases_keep_the_issues_left_out_as_about_the_pr_apart(tmp_path, monkeypatch, capsys):
+    save_records([_pr(1, "2026-12-01T00:00:00")], tmp_path / "store")
+    review = rv.ReviewCase(
+        case_id="review_1_0", repo="strands-agents/evals", pr=1, round_index=0, title="t", body="", base_sha="b",
+        head_sha="h", diff="", reference=[], merged_at="",
+    )  # fmt: skip
+    issue, rebase = (
+        rv.Issue(id="R1", text="fix the test", comment_ids=["c"]),
+        rv.Issue(id="R2", text="rebase", comment_ids=["c"]),
+    )
+    monkeypatch.setattr(cli, "build_review_cases", lambda labels, record, clones: [review])
+    monkeypatch.setattr(cli, "agent_call", lambda model_id: object())
+    monkeypatch.setattr(cli, "llm_judge", lambda model_id: object())
+    monkeypatch.setattr(cli, "checkout", lambda *args: tmp_path)
+    monkeypatch.setattr(cli, "_derive", lambda call, labeler, case, tree: ([issue], [rebase]))
+    common = ["--store", str(tmp_path / "store"), "--labels", _labels(tmp_path), "--work", str(tmp_path / "w")]
+
+    assert cli.main(["review-cases", *common, "--out", str(tmp_path / "rc"), "--model", "m"]) == 0
+
+    assert "issues left out as requests about the PR itself: 1" in capsys.readouterr().out
+    saved = rv.ReviewCase.model_validate_json((tmp_path / "rc" / "review_1_0.json").read_text())
+    assert [i.id for i in saved.issues] == ["R1"] and [i.id for i in saved.process_issues] == ["R2"]
+
+
 def test_address_cases_build_resolution_tests_only_after_a_checklist(tmp_path, monkeypatch, capsys):
     save_records([_pr(1, "2026-12-01T00:00:00")], tmp_path / "store")
     comment = CommentToAddress(id="c", body="b", kind="inline", path="a.py", line=1, criterion="Design focus")
@@ -242,7 +266,7 @@ def test_address_cases_build_resolution_tests_only_after_a_checklist(tmp_path, m
 
     monkeypatch.setattr(cli, "_checklist", no_checklist)
     assert cli.main(command) == 0 and built == [], "no image builds for a case that gets no checklist"
-    monkeypatch.setattr(cli, "_checklist", lambda *args: [])
+    monkeypatch.setattr(cli, "_checklist", lambda *args: ([], []))
     assert cli.main(command) == 0 and built == ["address_1_0"]
 
 

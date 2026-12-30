@@ -11,7 +11,9 @@ Follows FineCR (arXiv 2612.01019), which publishes its method and criteria but n
 - **Eligible (FineCR EC2):** the PR author's own comments are replies, not review, and are
   dropped. Other bots are dropped. Strandly's comments are kept and tagged, per the plan.
 - **Screener (FineCR EC1, Martian's skip list):** an LLM decides whether the comment asks for or
-  implies a change. An ``Uncertain`` answer counts as not actionable, as in FineCR.
+  implies a change. An ``Uncertain`` answer counts as not actionable, as in FineCR. A comment that
+  only asks for something done to the pull request (rebasing, editing its description) is not
+  actionable (Kiro's rule); review and address cases leave out such parts of other comments.
 - **Criterion labeler (FineCR 3.4, Table 2):** one of the 14 criteria, or none (dropped), plus a
   defect flag for the defects-only score (LangChain's subset, plan row 13).
 - **Linker (FineCR 3.5):** candidates are the PR's later commits that change a file the comment
@@ -508,48 +510,82 @@ def _severity(author: Author, body: str) -> str | None:
 
 # --- LLM steps --------------------------------------------------------------------------------
 
+PR_REQUESTS = (
+    "rebasing, merging main in, squashing, choosing the merge strategy, editing the PR title or description, "
+    "linking an issue or another PR from the PR, or rerunning CI"
+)
+"""Requests met on the pull request rather than in the repository's files: no reviewer can see them in the diff and
+no patch can meet them (harness-sdk #7323 round 0 asked to rebase with ``git rebase --onto``)."""
+
 SCREEN_QUESTION: Question = {
     "question": (
         "Does this review comment ask for, or clearly imply, a change to the code, tests, documentation "
         "or design? Explicit requests, questions that point to a possible issue, optional or nit "
         "suggestions and GitHub suggestion blocks count. Read the whole comment: if any part of it "
-        "requests a change, answer true, even if it starts with approval. Answer false if it only "
+        "requests such a change, answer true, even if it starts with approval. Answer false if it only "
         "approves the change, thanks the developer, reports a status, progress, quota or limit, is a "
         "summary with no concrete finding, is a summary whose every finding repeats another comment in the "
         'round, says "looks good" or "no issues found", or discusses a '
-        "topic without implying any change. Also answer false for a follow-up that only confirms a "
+        "topic without implying any change. Answer false too if it only asks for something done to the "
+        f"pull request rather than to the repository's files: {PR_REQUESTS}. Also answer false for a "
+        "follow-up that only confirms a "
         "fix, acknowledges a clarification, or says a parent comment was wrong, too broad, "
         "pre-existing, already addressed or out of scope, unless it raises a new distinct issue."
     ),
     "choices": "boolean",
 }
-"""FineCR's EC1 definition and screener rules, plus Martian's skip list (``EXTRACT_BOT_SUGGESTIONS``)."""
+"""FineCR's EC1 definition and screener rules, plus Martian's skip list (``EXTRACT_BOT_SUGGESTIONS``) and requests
+about the pull request itself (``PR_REQUESTS``, Kiro's)."""
 
 
-def classify_questions() -> dict[str, Question]:
+def classify_questions(subject: str = "comment") -> dict[str, Question]:
+    """FineCR's criterion question and the defect flag, about a review comment or, as ``subject``, about one reviewer
+    issue or requirement written from comments, which is judged alone (its comments may raise other concerns)."""
     taxonomy = "\n".join(
         f"- {name} ({category}): {definition} Reviewer question: {question}"
         for name, (category, definition, question) in CRITERIA.items()
     )
+    alone = (
+        ""
+        if subject == "comment"
+        else f" Judge the {subject} alone; the comments it comes from may raise other concerns."
+    )
     return {
         "criterion": {
             "question": (
-                "Which criterion matches the comment's main request? Classify by the reviewer's main "
+                f"Which criterion matches the {subject}'s main request?{alone} Classify by the reviewer's main "
                 'intent, not by surface words such as "nit" or "suggest". Compare the two or three '
-                "closest criteria before answering. If the comment raises several concerns, pick its "
+                f"closest criteria before answering. If the {subject} raises several concerns, pick its "
                 f"main one. Pick {NO_CRITERION!r} if none fits.\n{taxonomy}"
             ),
             "choices": [*CRITERIA, NO_CRITERION],
         },
         "defect": {
             "question": (
-                "Does the comment point to a real defect that the change introduces, such as wrong "
+                f"Does the {subject} point to a real defect that the change introduces, such as wrong "
                 "behavior, a crash, data loss or a missing case that breaks something, rather than a "
                 "style, naming, documentation, test or design preference?"
             ),
             "choices": "boolean",
         },
     }
+
+
+def process_question(subject: str) -> Question:
+    """Whether one reviewer issue or requirement only asks for something done to the pull request (``PR_REQUESTS``)."""
+    return {
+        "question": (
+            f"Does the {subject} only ask for something done to the pull request rather than to the repository's "
+            f"files: {PR_REQUESTS}? Answer false if it asks for any change to code, tests, documentation or other "
+            "files, such as a code comment or a test that refers to an issue."
+        ),
+        "choices": "boolean",
+    }
+
+
+def criterion_of(answer: object) -> str | None:
+    """The criterion a labeler answered, or None for none of them or an ``Uncertain`` answer."""
+    return answer if isinstance(answer, str) and answer in CRITERIA else None
 
 
 def link_questions(candidates: list[str]) -> dict[str, Question]:
@@ -581,9 +617,8 @@ async def screen(model: DecisionModel, state: str) -> bool:
 async def classify(model: DecisionModel, state: str) -> tuple[str | None, bool | None]:
     """(criterion, defect); None when the comment fits no criterion or the answer is ``Uncertain``."""
     result = await model.ask(state, classify_questions())
-    criterion, defect = result.answers["criterion"], result.answers["defect"]
-    name = criterion if isinstance(criterion, str) and criterion in CRITERIA else None
-    return name, None if isinstance(defect, Uncertain) else bool(defect)
+    defect = result.answers["defect"]
+    return criterion_of(result.answers["criterion"]), None if isinstance(defect, Uncertain) else bool(defect)
 
 
 async def link(model: DecisionModel, state: str, candidates: list[str]) -> Link:

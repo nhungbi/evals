@@ -363,6 +363,7 @@ def _review_cases(cases: list[ReviewCase], given: bool) -> dict[str, Any]:
             "answer key: " + ", ".join(f"{n} {who}" for who, n in producers) + " comments",
         ]
         lines += [f"{i.id}: {i.text}" for i in case.issues] or ["issues: not derived yet (review-cases --model)"]
+        lines += [f"{i.id} (left out, about the PR itself): {i.text}" for i in case.process_issues]
         fields.append(_field(f"round {case.round_index}", lines))
     return _step("Review cases", "review", "done", _n(len(cases), "case"), fields)
 
@@ -424,6 +425,9 @@ def _tasks(fix: FixCase | None, reviews: list[ReviewCase], addresses: list[Addre
             for i in review.issues
         ]
         grader = [_block("issues (the answer key)", "\n\n".join(issues) or "not derived yet (review-cases --model)")]
+        if review.process_issues:
+            left_out = "\n\n".join(f"{i.id} {i.text}" for i in review.process_issues)
+            grader.append(_block("left out: asks only for something done to the PR, not graded", left_out))
         tasks.append(_task(f"Review case, round {review.round_index}", agent, grader))
     for address in sorted(addresses, key=lambda c: (c.round_index, c.push_back, c.case_id)):
         shown = address.agent_view()
@@ -441,11 +445,12 @@ def _tasks(fix: FixCase | None, reviews: list[ReviewCase], addresses: list[Addre
             kind = f" ({address.push_back_kind})" if address.push_back_kind else ""
             title = f"Address-review case, round {address.round_index} · push-back{kind}"
         else:
-            checklist = "\n".join(f"{r.id}: {r.text}" for r in address.requirements)
-            grader = [
-                _block("checklist (RRSJ)", checklist or "not derived yet (address-cases --model)"),
-                _block("developer fix", address.developer_patch or "(tests only)"),
-            ]
+            checklist = "\n".join(f"{r.id} [{r.criterion}]: {r.text}" for r in address.requirements)
+            grader = [_block("checklist (RRSJ)", checklist or "not derived yet (address-cases --model)")]
+            if address.process_requirements:
+                left_out = "\n".join(f"{r.id}: {r.text}" for r in address.process_requirements)
+                grader.append(_block("left out: asks only for something done to the PR, not graded", left_out))
+            grader.append(_block("developer fix", address.developer_patch or "(tests only)"))
             if address.developer_test_patch:
                 grader.append(_block("developer tests", address.developer_test_patch))
             if address.resolution_tests is not None:

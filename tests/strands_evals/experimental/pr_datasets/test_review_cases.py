@@ -5,10 +5,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from strands.decisions import Uncertain
 from strands.types.exceptions import StructuredOutputException
 
 from strands_evals._async import run_async
 from strands_evals.experimental.pr_datasets import review_cases as rv
+from strands_evals.experimental.pr_datasets import review_comments as rc
 from strands_evals.experimental.pr_datasets.records import Author, AuthorType, Commit, PullRequestRecord
 from strands_evals.experimental.pr_datasets.review_comments import (
     Feedback,
@@ -17,7 +19,7 @@ from strands_evals.experimental.pr_datasets.review_comments import (
     ReviewLabels,
     ReviewRound,
 )
-from tests.strands_evals.experimental.pr_datasets.decision_fakes import Decider
+from tests.strands_evals.experimental.pr_datasets.decision_fakes import Decider, ItemLabeler
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
@@ -103,10 +105,12 @@ def test_one_concern_labeled_with_several_criteria_is_one_issue():
     merged = rv._IssueOut(id="R1", text="restore the try/except", comment_ids=["c3", "c2", "c1"])
 
     assert rv.issue_errors([merged], reference) == []
-    assert rv._issue(merged, reference).criterion == "Edge cases & failure scenarios", "the earliest comment's"
+    issue, process = run_async(lambda: rv.label_issue(ItemLabeler({}), _case(reference), merged))
+    assert issue.criterion == "Edge cases & failure scenarios", "no criterion answered: the earliest comment's"
+    assert not process
 
 
-def test_derive_issues_retries_with_the_violations_then_inherits_criteria():
+def test_derive_issues_retries_with_the_violations_then_labels_each_issue():
     reference = [_ref("c1", defect=True), _ref("c2", criterion="Naming clarity", producer="strandly")]
     bad = {"issues": [{"id": "R1", "text": "x", "comment_ids": ["c1"]}]}
     good = {
@@ -116,20 +120,70 @@ def test_derive_issues_retries_with_the_violations_then_inherits_criteria():
         ]
     }
     call = Scripted(_IssueList=[bad, good])
+    labeler = ItemLabeler({"R1": {"criterion": "Functionality & requirements", "defect": Uncertain("unclear")}})
 
-    issues = run_async(lambda: rv.derive_issues(call, _case(reference)))
+    issues, process = run_async(lambda: rv.derive_issues(call, labeler, _case(reference)))
 
-    assert [(i.id, i.criterion, i.defect, i.producers) for i in issues] == [
-        ("R1", "Edge cases & failure scenarios", True, ["human"]),
-        ("R2", "Naming clarity", False, ["strandly"]),
-    ]
+    assert [(i.id, i.criterion, i.category, i.defect, i.producers) for i in issues] == [
+        ("R1", "Functionality & requirements", "Correctness & Behavior", True, ["human"]),
+        ("R2", "Naming clarity", None, False, ["strandly"]),
+    ], "R1's own criterion; an unsure defect answer and R2's missing criterion fall back to their comments"
+    assert process == []
     assert "comments not covered by any issue: ['c2']" in call.calls[1][1]
+    assert len(labeler.calls) == 2, "only the valid list is labeled"
+
+
+def test_each_issue_gets_its_own_criterion_and_requests_about_the_pr_are_left_out():
+    """harness-sdk #7323 round 0: one comment made 5 issues, all labeled "Test validity" as the comment was, and one
+    asked to rebase with ``git rebase --onto``, which no reviewer can see in the diff."""
+    comment = rv.ReferenceComment(
+        id="c1",
+        producer="human",
+        kind="discussion",
+        body="1. Three of the new tests fail in CI ...\n3. Once #7297 merges, rebase this onto main with "
+        "`git rebase --onto` ...\n4. Link #7322 from the new regression tests.",
+        criterion="Test validity (not just presence)",
+        category="Testing & Verification",
+    )
+    stage_1 = {
+        "issues": [
+            {"id": "R1", "text": "three tests fail under LOG_LEVEL=DEBUG", "comment_ids": ["c1"]},
+            {"id": "R2", "text": "rebase onto main with `git rebase --onto`", "comment_ids": ["c1"]},
+            {"id": "R3", "text": "link #7322 from the new regression tests", "comment_ids": ["c1"]},
+        ]
+    }
+    labeler = ItemLabeler(
+        {
+            "R1": {"criterion": "Test validity (not just presence)", "defect": True},
+            "R2": {"criterion": rc.NO_CRITERION, "process": True},
+            "R3": {"criterion": 'Comments explain "why"'},
+        }
+    )
+
+    issues, process = run_async(lambda: rv.derive_issues(Scripted(_IssueList=[stage_1]), labeler, _case([comment])))
+
+    assert [(i.id, i.criterion, i.defect) for i in issues] == [
+        ("R1", "Test validity (not just presence)", True),
+        ("R3", 'Comments explain "why"', False),
+    ]
+    assert [i.id for i in process] == ["R2"]
+    state, questions = next(c for c in labeler.calls if "<reviewer_issue id='R2'>" in c[0])
+    assert questions == ["criterion", "defect", "process"]
+    assert "rebase onto main" in state and "Link #7322 from the new regression tests" in state, "with its comment"
+    assert "Judge the reviewer issue alone" in rc.classify_questions("reviewer issue")["criterion"]["question"]
+
+
+def test_a_case_whose_every_issue_is_about_the_pr_gets_no_issue_list():
+    stage_1 = {"issues": [{"id": "R1", "text": "squash the commits", "comment_ids": ["c1"]}]}
+    labeler = ItemLabeler({"R1": {"process": True}})
+    with pytest.raises(ValueError, match="every issue only asks for something done to the PR"):
+        run_async(lambda: rv.derive_issues(Scripted(_IssueList=[stage_1]), labeler, _case([_ref("c1")])))
 
 
 def test_derive_issues_gives_up_after_three_bad_lists():
     bad = {"issues": []}
     with pytest.raises(ValueError, match="no valid issue list"):
-        run_async(lambda: rv.derive_issues(Scripted(_IssueList=[bad] * 3), _case([_ref("c1")])))
+        run_async(lambda: rv.derive_issues(Scripted(_IssueList=[bad] * 3), ItemLabeler({}), _case([_ref("c1")])))
 
 
 def test_exclude_producers_drops_issues_only_their_excluded_producers_raised():

@@ -271,6 +271,20 @@ def test_the_screener_drops_a_summary_that_only_repeats_the_rounds_comments(pr_c
     assert "<other_comments_in_round>" in screener.calls[0][0], "the screener sees what the summary could repeat"
 
 
+def test_a_request_about_the_pr_itself_is_not_actionable():
+    """harness-sdk #7323 round 0 asked to rebase with ``git rebase --onto``: no reviewer sees that in the diff and no
+    patch can meet it. Linking an issue from a test changes a file, so that stays."""
+    screen = rc.SCREEN_QUESTION["question"]
+    assert (
+        f"only asks for something done to the pull request rather than to the repository's files: {rc.PR_REQUESTS}"
+        in (screen)
+    )
+    assert "if any part of it requests such a change, answer true" in screen, "not a request about the PR alone"
+    assert "rebasing" in rc.PR_REQUESTS and "a test that refers to an issue" in rc.process_question("x")["question"]
+    comment = rc.classify_questions()["criterion"]["question"]
+    assert comment.startswith("Which criterion matches the comment's main request? Classify"), "comments as before"
+
+
 def test_uncertain_screener_answer_is_not_actionable(pr_clone, monkeypatch):
     labels, (_, classifier, linker), _ = _labeled(pr_clone, monkeypatch, screener_answer=Uncertain("unclear"))
 

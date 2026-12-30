@@ -225,6 +225,36 @@ def test_dashboard_reads_case_directories_and_screened_rounds(tmp_path):
     assert 'r.url.startsWith("https://github.com/")' in page, "only GitHub URLs become links (not javascript:)"
 
 
+def test_tasks_show_what_was_left_out_as_about_the_pr_itself():
+    from strands_evals.experimental.pr_datasets.address_review import AddressCase, CommentToAddress, Requirement
+    from strands_evals.experimental.pr_datasets.review_cases import Issue, ReviewCase
+
+    validity = "Test validity (not just presence)"
+    review = ReviewCase(
+        case_id="review_1_0", repo="strands-agents/evals", pr=1, round_index=0, title="t", body="", base_sha="b",
+        head_sha="h", diff="", reference=[], merged_at="",
+        issues=[Issue(id="R1", text="fix the test", comment_ids=["c"], criterion=validity)],
+        process_issues=[Issue(id="R2", text="rebase onto main", comment_ids=["c"])],
+    )  # fmt: skip
+    address = AddressCase(
+        case_id="address_1_0", repo="strands-agents/evals", pr=1, round_index=0, title="t", body="", head_sha="h",
+        comments=[CommentToAddress(id="c", body="b", kind="discussion")], developer_patch="", merged_at="",
+        requirements=[Requirement(id="Q1", text="the test passes", comment_ids=["c"], criterion=validity)],
+        process_requirements=[Requirement(id="Q2", text="the branch is rebased", comment_ids=["c"])],
+    )  # fmt: skip
+
+    tasks = {
+        t["title"]: {b["label"]: b["text"] for b in t["grader"]} for t in dashboard._tasks(None, [review], [address])
+    }
+
+    left_out = "left out: asks only for something done to the PR, not graded"
+    assert tasks["Review case, round 0"][left_out] == "R2 rebase onto main"
+    assert tasks["Address-review case, round 0"]["checklist (RRSJ)"] == f"Q1 [{validity}]: the test passes"
+    assert tasks["Address-review case, round 0"][left_out] == "Q2: the branch is rebased"
+    lines = dashboard._review_cases([review], True)["fields"][0]["value"]
+    assert lines[-2:] == ["R1: fix the test", "R2 (left out, about the PR itself): rebase onto main"]
+
+
 def test_rounds_with_nothing_to_label_are_stopped_not_partial():
     comment = Feedback(
         id="c", kind="inline", author=Author(login="dev"), body="b", created_at=NOW, anchor_sha="h", path="a.py"

@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from strands.decisions import Uncertain
 from strands.types.exceptions import StructuredOutputException
 
 from strands_evals._async import run_async
@@ -17,7 +18,7 @@ from strands_evals.experimental.pr_datasets.review_comments import (
     ReviewLabels,
     ReviewRound,
 )
-from tests.strands_evals.experimental.pr_datasets.decision_fakes import Decider
+from tests.strands_evals.experimental.pr_datasets.decision_fakes import Decider, ItemLabeler
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
@@ -248,16 +249,48 @@ def test_derive_checklist_requires_the_developer_fix_to_pass():
     fails = [_judgments({"Q1"})] * 3
     passes = [_judgments({"Q1", "Q2"})] * 3
     call = Scripted(_Checklist=[one, one])
-    judge = Decider(*fails, *passes)
+    judge = ItemLabeler({"Q2": {"criterion": "Naming clarity"}}, rest=Decider(*fails, *passes))
 
-    requirements = run_async(lambda: ar.derive_checklist(call, judge, _case()))
+    requirements, process = run_async(lambda: ar.derive_checklist(call, judge, _case()))
 
     assert [(r.id, r.criterion) for r in requirements] == [
         ("Q1", "Edge cases & failure scenarios"),
-        ("Q2", "Edge cases & failure scenarios"),
-    ]
+        ("Q2", "Naming clarity"),
+    ], "Q2's own criterion; Q1 got none, so its comment's"
+    assert process == []
     retry = [p for name, p in call.calls if name == "_Checklist"][1]
     assert "the developer's fix doesn't satisfy ['Q2']" in retry
+
+
+def test_requirements_about_the_pr_are_left_out_before_the_developer_fix_is_judged():
+    """No patch can rebase a branch, so such a requirement failed the developer's fix and lost the case."""
+    checklist = {
+        "requirements": [
+            {"id": "Q1", "text": "parse(None) returns None", "comment_ids": ["c1"]},
+            {"id": "Q2", "text": "the branch is rebased onto main", "comment_ids": ["c1"]},
+        ]
+    }
+    rest = Decider(*[_judgments({"Q1"}, ids=("Q1",))] * 3)
+    judge = ItemLabeler({"Q2": {"process": True}}, rest=rest)
+
+    requirements, process = run_async(lambda: ar.derive_checklist(Scripted(_Checklist=[checklist]), judge, _case()))
+
+    assert [r.id for r in requirements] == ["Q1"] and [r.id for r in process] == ["Q2"]
+    assert rest.calls[0][1] == ["req0", "destructive"], "the developer's fix is judged on Q1 alone"
+    state, questions = next(c for c in judge.calls if "<requirement id='Q2'>" in c[0])
+    assert questions == ["criterion", "process"] and "parse(None) crashes" in state, "with its comment"
+
+    only = {"requirements": [checklist["requirements"][1]]}
+    with pytest.raises(ValueError, match="every requirement only asks for something done to the PR"):
+        run_async(
+            lambda: ar.derive_checklist(Scripted(_Checklist=[only]), ItemLabeler({"Q2": {"process": True}}), _case())
+        )
+
+
+def test_a_comment_with_no_requirement_left_is_not_resolved():
+    case = _case(comments=[_comment("a"), _comment("b", body="please rebase")], requirements=[_req("Q1", ["a"])])
+    result = ar.resolution(case, ar.PatchVerdict(satisfied=["Q1"], destructive=False))
+    assert result.correct and result.resolved_comments == ["a"]
 
 
 def test_judge_patch_takes_a_majority_per_requirement_and_for_destructive():
@@ -333,11 +366,16 @@ def test_a_misspelled_name_makes_no_push_back_case():
     assert ar.push_back_cases(on_head) == [], "only a negation copy makes the request wrong"
 
 
-def test_a_requirement_may_cover_comments_of_two_criteria_and_takes_the_first():
+def test_a_requirement_may_cover_comments_of_two_criteria_and_falls_back_to_the_first():
     comments = [_comment("a", criterion="Naming clarity"), _comment("b", criterion="Ask for appropriate tests")]
     merged = ar._RequirementOut(id="Q1", text="x", comment_ids=["b", "a"])
     assert ar.checklist_errors([merged], comments) == []
-    assert ar._requirement(merged, comments).criterion == "Naming clarity"
+    case = _case(comments=comments)
+    unsure = ItemLabeler({"Q1": {"criterion": Uncertain("unclear")}})
+    requirement, process = run_async(lambda: ar.label_requirement(unsure, case, merged))
+    assert requirement.criterion == "Naming clarity" and not process, "no criterion answered: the earliest comment's"
+    labeled = ItemLabeler({"Q1": {"criterion": "Ask for appropriate tests"}})
+    assert run_async(lambda: ar.label_requirement(labeled, case, merged))[0].criterion == "Ask for appropriate tests"
 
 
 def test_code_near_reads_a_deleted_files_own_hunk(tmp_path):
